@@ -5,7 +5,7 @@
 
   <groupId>ai.emailclaw</groupId>
   <artifactId>emailclaw</artifactId>
-  <version>26.11.25</version>
+  <version>26.11.30</version>
 
   <name>emailclaw</name>
   <url>https://emailclaw.email</url>
@@ -171,7 +171,7 @@
     <dependency>
         <groupId>org.jline</groupId>
         <artifactId>jline</artifactId>
-        <version>4.5.0</version>
+        <version>4.7.0</version>
         <scope>compile</scope>
     </dependency>
     
@@ -179,7 +179,7 @@
 	<dependency>
 	    <groupId>com.microsoft.playwright</groupId>
 	    <artifactId>playwright</artifactId>
-	    <version>1.64.0</version>
+	    <version>1.65.1</version>
 	    <scope>compile</scope>
 	</dependency>
 			
@@ -205,19 +205,19 @@
     <dependency>
         <groupId>tools.jackson.core</groupId>
         <artifactId>jackson-databind</artifactId>
-        <version>3.2.4</version>
+        <version>3.3.0</version>
         <scope>compile</scope>
     </dependency>
     <dependency>
         <groupId>com.fasterxml.jackson.core</groupId>
         <artifactId>jackson-annotations</artifactId>
-        <version>2.22</version>
+        <version>2.23</version>
         <scope>compile</scope>
     </dependency>
     <dependency>
         <groupId>tools.jackson.core</groupId>
         <artifactId>jackson-core</artifactId>
-        <version>3.2.4</version>
+        <version>3.3.0</version>
         <scope>compile</scope>
     </dependency>
 
@@ -275,14 +275,14 @@
     <dependency>
       <groupId>org.jsoup</groupId>
       <artifactId>jsoup</artifactId>
-      <version>1.23.2</version>
+      <version>1.24.1</version>
     </dependency>
 
     <!-- Source: https://mvnrepository.com/artifact/org.xerial/sqlite-jdbc -->
     <dependency>
         <groupId>org.xerial</groupId>
         <artifactId>sqlite-jdbc</artifactId>
-        <version>3.53.4.0</version>
+        <version>3.54.1.0</version>
         <scope>compile</scope>
     </dependency>
 
@@ -344,7 +344,31 @@
   <build>
     <plugins>
       
-      <plugin>
+          <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.7.0</version>
+                <executions>
+                    <execution>
+                        <id>enforce-maven</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireMavenVersion>
+                                    <version>[3.6.3,)</version>
+                                </requireMavenVersion>
+                                <requireJavaVersion>
+                                    <version>[25,)</version>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+          </plugin>
+          
+          <plugin>
           <groupId>com.mycila</groupId>
           <artifactId>license-maven-plugin</artifactId>
           <version>5.0.0</version>

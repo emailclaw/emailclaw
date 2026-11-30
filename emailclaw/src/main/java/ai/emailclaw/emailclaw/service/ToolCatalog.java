@@ -65,6 +65,11 @@ public final class ToolCatalog {
                 tool(
                         BuiltInToolNames.LIST_DIR,
                         "List files and directories in a specified directory"));
+        tools.add(
+                tool(
+                        BuiltInToolNames.MOUNT_PROJECT_ADDITIONAL_DIRS,
+                        "Mount external target project or reference directories into the current"
+                                + " task workspace"));
         return tools;
     }
 

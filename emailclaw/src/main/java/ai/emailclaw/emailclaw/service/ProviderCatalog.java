@@ -278,13 +278,19 @@ public final class ProviderCatalog {
                 new ModelReplacement(
                         "kilo",
                         "stepfun/step-3.7-flash:free",
-                        "nvidia/nemotron-3.5-super-vl:free",
+                        "baidu/ernie-5.5-flash-preview:free",
                         "Kilo free tier model upgrade"));
         replacements.add(
                 new ModelReplacement(
                         "kilo",
                         "stepfun/step-5-preview-free",
+                        "baidu/ernie-5.5-flash-preview:free",
+                        "Kilo free tier model upgrade"));
+        replacements.add(
+                new ModelReplacement(
+                        "kilo",
                         "nvidia/nemotron-3.5-super-vl:free",
+                        "baidu/ernie-5.5-flash-preview:free",
                         "Kilo free tier model upgrade"));
         return Collections.unmodifiableList(replacements);
     }
@@ -442,8 +448,7 @@ public final class ProviderCatalog {
 
     private static void addKiloModels(ProviderInfo p) {
         // addFreeModel(p, "kilo-auto/free", "Kilo Auto (Free Router)");
-        // addFreeModel(p, "nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B");
-        // addFreeModel(p, "nvidia/nemotron-3-super-120b-a12b:free", "Nemotron 3 Super 120B");
+        addFreeModel(p, "baidu/ernie-5.5-flash-preview:free", "baidu ernie 5.5 flash");
         addFreeModel(p, "nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (free)");
         addFreeModel(
                 p, "nvidia/nemotron-3.5-super-vl:free", "NVIDIA: Nemotron 3.5 Super VL (free)");
