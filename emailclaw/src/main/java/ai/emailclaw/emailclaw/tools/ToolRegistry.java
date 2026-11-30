@@ -45,7 +45,8 @@ public class ToolRegistry {
                     new NetworkFetchTool(webFetchCoordinator, browserSessionManager),
                     new SystemCommandTool(),
                     new AgentManagementTool(),
-                    new MemoryTools()
+                    new MemoryTools(),
+                    new ProjectWorkspaceTools()
                 };
 
         for (EmailclawTool t : tools) {

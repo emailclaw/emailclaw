@@ -1091,9 +1091,6 @@ If you did not send this email, someone may be attempting to spoof your email ad
                         new Object[] {sendAttachments.size(), session.getId()});
             }
         }
-        if (sendAttachments.isEmpty() && session != null) {
-            sendAttachments.addAll(collectProjectAttachments(session));
-        }
         String finalContent = content != null ? content.trim() : "";
         if (finalContent.isBlank() && sendAttachments.isEmpty()) {
             finalContent = NO_FINAL_TEXT;
@@ -1103,29 +1100,6 @@ If you did not send this email, someone may be attempting to spoof your email ad
         } catch (Exception e) {
             throw new IOException("Failed to send reply email", e);
         }
-    }
-
-    List<Path> collectProjectAttachments(ChatSessionInfo session) {
-        List<Path> result = new ArrayList<>();
-        if (session == null || this.projectService == null) {
-            return result;
-        }
-        ai.emailclaw.emailclaw.model.ProjectInfo project = findSessionProject(session);
-        if (project != null && notBlank(project.getBaseDirectory())) {
-            Path projectDir =
-                    Path.of(FileNameUtils.expandUserHome(project.getBaseDirectory()))
-                            .toAbsolutePath()
-                            .normalize();
-            if (Files.isDirectory(projectDir)) {
-                try (java.util.stream.Stream<Path> stream = Files.list(projectDir)) {
-                    stream.filter(Files::isRegularFile)
-                            .filter(p -> !p.getFileName().toString().startsWith("."))
-                            .forEach(result::add);
-                } catch (IOException ignored) {
-                }
-            }
-        }
-        return result;
     }
 
     /**

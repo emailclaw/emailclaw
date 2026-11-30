@@ -15,6 +15,7 @@ import ai.emailclaw.emailclaw.model.AgentConfiguration;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
 import ai.emailclaw.emailclaw.model.ModelInfo;
+import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.SecuritySettings;
 import ai.emailclaw.emailclaw.model.SkillInfo;
@@ -98,7 +99,8 @@ public class AgentRuntimeDispatcher {
                     + " generated code) — including when the user asks to send a file as an"
                     + " email attachment (e.g. \"做为附件发给我\" / \"作为附件发给我\" / \"send as an"
                     + " attachment\"):\n"
-                    + "1. First create/write the file in the Project Base Directory using"
+                    + "1. First create/write the file in the Task Workspace Directory (or a"
+                    + " mounted target project directory) using"
                     + " `write_file`.\n"
                     + "2. Then you MUST immediately call the `deliver_artifact` tool"
                     + " (`deliver_artifact(filePath=..., fileName=..., force=true)`) to stage"
@@ -270,6 +272,8 @@ public class AgentRuntimeDispatcher {
                         ? this.repository.paths().root.toString()
                         : System.getProperty("user.home", "");
 
+        String mountedTargetDirsSummary = formatMountedAdditionalDirs(project);
+
         sysPrompt +=
                 String.format(
                         "\n\n"
@@ -282,11 +286,12 @@ public class AgentRuntimeDispatcher {
                                 + " directory, NOT /root)\n"
                                 + "- Current Project ID: %s\n"
                                 + "- Current Project Name: %s\n"
-                                + "- Project Base Directory: %s (Default `pwd` for `execute` shell"
-                                + " commands and working directory for all project files,"
-                                + " generated documents, code, and attachments; omit"
-                                + " `working_directory` when running shell commands in this"
-                                + " directory)\n"
+                                + "- Task Workspace Directory (baseDirectory): %s (Emailclaw's"
+                                + " managed workspace for this task/session, default `pwd` for"
+                                + " `execute` shell commands, inbound attachments, and"
+                                + " deliverables when no external target directory is mounted;"
+                                + " omit `working_directory` when running shell commands here)\n"
+                                + "- Mounted Target Project Directories (additionalDirs): %s\n"
                                 + "- Agent Workspace Directory: %s (Internal storage for agent"
                                 + " memory and configuration only)\n",
                         channel == null ? "unknown" : channel,
@@ -297,6 +302,7 @@ public class AgentRuntimeDispatcher {
                         projectIdStr,
                         projectNameStr,
                         projectRoot,
+                        mountedTargetDirsSummary,
                         agentWorkspace);
 
         Toolkit toolkit = toolService.buildToolkit(toolRuntimeContext);
@@ -339,6 +345,27 @@ public class AgentRuntimeDispatcher {
                         + "- Cross-Session FTS5 & Dialectic Recall: Use `session_search` for"
                         + " historical conversations, `memory_search` for long-term notes, and"
                         + " `query_user_model` when resolving situational user preferences.";
+        sysPrompt +=
+                "\n\n# Task Workspace vs. Mounted Target Project Directories\n"
+                        + "- **Task Workspace Directory (`baseDirectory`)**: Emailclaw's managed"
+                        + " container for the current task/session (stores inbound email"
+                        + " attachments, standalone deliverables, and task artifacts). When the"
+                        + " user does not specify an external project directory, perform work"
+                        + " directly inside this directory.\n"
+                        + "- **Mounted Target Project Directories (`additionalDirs`)**: External"
+                        + " host directories representing the user's real target codebases,"
+                        + " repositories, or reference folders.\n"
+                        + "- **Dynamic Mounting**: Whenever the user asks to create, inspect,"
+                        + " build, or modify a real target project or reference folder at a"
+                        + " specific host path outside `baseDirectory` that is not yet listed"
+                        + " under `Mounted Target Project Directories (additionalDirs)`, call"
+                        + " `mount_project_additional_dirs` first (`writable=true` for target"
+                        + " projects to create or edit; `writable=false` for read-only"
+                        + " reference codebases) so it is persisted on `project.additionalDirs`.\n"
+                        + "- **Tool Path Selection**: When working inside a mounted target"
+                        + " project directory, pass its absolute path to file tools (`read_file`,"
+                        + " `write_file`, `edit_file`, `list_files`, `grep_files`, `glob_files`)"
+                        + " and pass it as `working_directory` to `execute`.";
         sysPrompt += ARTIFACT_DELIVERY_INSTRUCTION;
 
         java.util.List<Path> additionalRoots = new java.util.ArrayList<>();
@@ -382,11 +409,13 @@ public class AgentRuntimeDispatcher {
             }
         }
         if (project.getAdditionalDirs() != null) {
-            for (String dir : project.getAdditionalDirs().keySet()) {
+            for (Map.Entry<String, Boolean> entry : project.getAdditionalDirs().entrySet()) {
+                String dir = entry.getKey();
                 if (dir != null && !dir.isBlank()) {
                     Path p =
                             Path.of(FileNameUtils.expandUserHome(dir)).toAbsolutePath().normalize();
-                    if (Files.isDirectory(p) && !additionalRoots.contains(p)) {
+                    if ((Files.isDirectory(p) || Boolean.TRUE.equals(entry.getValue()))
+                            && !additionalRoots.contains(p)) {
                         additionalRoots.add(p);
                     }
                 }
@@ -600,6 +629,37 @@ public class AgentRuntimeDispatcher {
                 .filter(item -> modelId.equals(item.getId()))
                 .findFirst()
                 .orElse(null);
+    }
+
+    /**
+     * Formats the project's mounted external directories (`additionalDirs`) for `# Context
+     * Information` in the system prompt.
+     */
+    private String formatMountedAdditionalDirs(ProjectInfo project) {
+        Map<String, Boolean> additionalDirs = project.getAdditionalDirs();
+        if (additionalDirs == null || additionalDirs.isEmpty()) {
+            return "none (Call `mount_project_additional_dirs` when the user specifies external"
+                    + " target project or reference directories)";
+        }
+        List<String> formatted = new ArrayList<>();
+        for (Map.Entry<String, Boolean> entry : additionalDirs.entrySet()) {
+            String dir = entry.getKey();
+            if (dir == null || dir.isBlank()) {
+                continue;
+            }
+            String normalizedPath =
+                    Path.of(FileNameUtils.expandUserHome(dir))
+                            .toAbsolutePath()
+                            .normalize()
+                            .toString();
+            String accessMode = Boolean.TRUE.equals(entry.getValue()) ? "writable" : "read-only";
+            formatted.add(normalizedPath + " [" + accessMode + "]");
+        }
+        if (formatted.isEmpty()) {
+            return "none (Call `mount_project_additional_dirs` when the user specifies external"
+                    + " target project or reference directories)";
+        }
+        return String.join(", ", formatted);
     }
 
     /**
