@@ -323,6 +323,7 @@ public class Fts5SearchService {
                 WHERE memory_notes_fts MATCH ?
                   AND f.agent_id = ?
                   AND (f.scope = 'GLOBAL' OR f.project_id = ?)
+                  AND m.state = 'ACTIVE'
                 ORDER BY raw_bm25 ASC
                 LIMIT ?
                 """;
@@ -355,9 +356,44 @@ public class Fts5SearchService {
                             }
                             return list;
                         });
-        return hits.stream()
-                .sorted(Comparator.comparingDouble(MemorySearchHit::score).reversed())
-                .toList();
+        List<MemorySearchHit> sorted =
+                hits.stream()
+                        .sorted(Comparator.comparingDouble(MemorySearchHit::score).reversed())
+                        .toList();
+        recordMemoryAccessTelemetry(sorted);
+        return sorted;
+    }
+
+    private void recordMemoryAccessTelemetry(List<MemorySearchHit> hits) {
+        if (hits.isEmpty()) {
+            return;
+        }
+        long now = DateTimeUtils.currentTimeMillis();
+        String updateSql =
+                """
+                UPDATE memory_notes
+                SET access_count = access_count + 1,
+                    last_accessed_at = ?
+                WHERE agent_id = ? AND project_id = ? AND scope = ? AND key = ? AND state = 'ACTIVE'
+                """;
+        try {
+            databaseManager.executeTransaction(
+                    conn -> {
+                        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                            for (MemorySearchHit hit : hits) {
+                                ps.setLong(1, now);
+                                ps.setString(2, hit.agentId());
+                                ps.setString(3, hit.projectId());
+                                ps.setString(4, hit.scope());
+                                ps.setString(5, hit.key());
+                                ps.addBatch();
+                            }
+                            ps.executeBatch();
+                        }
+                    });
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Failed to update memory access telemetry (non-critical)", e);
+        }
     }
 
     /**

@@ -10,16 +10,18 @@
  */
 package ai.emailclaw.emailclaw.service.memory;
 
+import ai.emailclaw.emailclaw.service.ToolRuntimeContext;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
-import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ReasoningInput;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.logging.Level;
@@ -27,29 +29,29 @@ import java.util.logging.Logger;
 import reactor.core.publisher.Flux;
 
 /**
- * Memory recall middleware - injects the current memory state as a HintBlock before each reasoning step.
+ * Prompt-cache-safe proactive memory recall middleware.
  *
- * <p>Reuses the pattern of {@code PlanToHintMiddleware}: loads recent memory entries from MemoryService,
- * and injects them into the message list of the reasoning input via {@link HintBlock}, ensuring the Agent is always aware of long-term memory.
- *
- * <p>Uses a memory cache to avoid repeated injection of the same memory content.
+ * <p>Instead of mutating the {@code MsgRole.SYSTEM} prefix on every turn (which destroys LLM KV
+ * Prompt Caches), general long-term memory ({@code MEMORY.md}, {@code USER.md}, {@code PROFILE.md})
+ * is injected as a frozen session snapshot during agent construction. This middleware only checks
+ * for explicit {@code proactive_*} memory reminders and appends new updates at the tail of the
+ * message list so the conversation prefix stays immutable.
  */
 public class MemoryRecallMiddleware implements MiddlewareBase {
     private static final Logger LOGGER = Logger.getLogger(MemoryRecallMiddleware.class.getName());
 
-    private static final int MAX_MEMORY_HINTS = 5;
+    private static final int MAX_PROACTIVE_HINTS = 5;
 
     private final MemoryService memoryService;
-    private final ai.emailclaw.emailclaw.service.ToolRuntimeContext toolRuntimeContext;
+    private final ToolRuntimeContext toolRuntimeContext;
 
     private final ConcurrentHashMap<String, String> hintCache = new ConcurrentHashMap<>();
 
     public MemoryRecallMiddleware(
-            MemoryService memoryService,
-            ai.emailclaw.emailclaw.service.ToolRuntimeContext toolRuntimeContext) {
+            MemoryService memoryService, ToolRuntimeContext toolRuntimeContext) {
         this.memoryService = memoryService;
         this.toolRuntimeContext = toolRuntimeContext;
-        LOGGER.info("MemoryRecallMiddleware initialization completed");
+        LOGGER.info("MemoryRecallMiddleware initialization completed (prompt-cache-safe mode)");
     }
 
     @Override
@@ -69,25 +71,29 @@ public class MemoryRecallMiddleware implements MiddlewareBase {
                 return next.apply(input);
             }
 
-            List<HintBlock> hints = new ArrayList<>();
-            StringBuilder hintText = new StringBuilder();
-            hintText.append("The following context has been recalled from long-term memory:\n");
-
+            String sessionId =
+                    (ctx != null && ctx.getSessionId() != null && !ctx.getSessionId().isBlank())
+                            ? ctx.getSessionId()
+                            : "default";
             String projectId = toolRuntimeContext.currentProject().getId();
+            StringBuilder hintText = new StringBuilder();
+            hintText.append("Proactive memory reminders:\n");
+
             int count = 0;
             for (MemoryScope scope : MemoryScope.values()) {
-                List<String> keys = memoryService.listMemoryNotes(agentId, scope, projectId);
-                for (String key : keys) {
-                    if (count >= MAX_MEMORY_HINTS) {
+                List<String> proactiveKeys =
+                        memoryService.listProactiveKeys(agentId, scope, projectId);
+                for (String key : proactiveKeys) {
+                    if (count >= MAX_PROACTIVE_HINTS) {
                         break;
                     }
-                    String cacheKey = scope.name() + ":" + key;
-                    String cached = hintCache.get(cacheKey);
+                    String cacheKey = sessionId + "|" + projectId + "|" + scope.name() + ":" + key;
                     var opt =
                             memoryService.readMemoryNote(
-                                    agentId, key, Object.class, scope, projectId);
+                                    agentId, key, String.class, scope, projectId);
                     if (opt.isPresent()) {
-                        String current = opt.get().toString();
+                        String current = opt.get();
+                        String cached = hintCache.get(cacheKey);
                         if (!current.equals(cached)) {
                             hintCache.put(cacheKey, current);
                             hintText.append("- [")
@@ -107,17 +113,33 @@ public class MemoryRecallMiddleware implements MiddlewareBase {
                 return next.apply(input);
             }
 
-            HintBlock hintBlock = new HintBlock("memory-recall", hintText.toString(), "MEMORY");
-            Msg hintMsg = Msg.builder().role(MsgRole.SYSTEM).content(List.of(hintBlock)).build();
-            List<Msg> newMessages = new ArrayList<>();
+            // Append proactive reminder as a synthetic USER TextBlock message at tail (matching
+            // AgentScope's TaskReminderMiddleware pattern) so index-0 SYSTEM + prefix remain intact
+            // for KV Prompt Cache hits.
+            String wrappedHint =
+                    "<system-reminder>\n"
+                            + hintText.toString().stripTrailing()
+                            + "\n</system-reminder>";
+            Msg hintMsg =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .name("system")
+                            .content(TextBlock.builder().text(wrappedHint).build())
+                            .metadata(
+                                    Map.of(
+                                            Msg.METADATA_SYNTHETIC,
+                                            true,
+                                            Msg.METADATA_REMINDER_KIND,
+                                            "proactive_memory"))
+                            .build();
+            List<Msg> newMessages = new ArrayList<>(input.messages());
             newMessages.add(hintMsg);
-            newMessages.addAll(input.messages());
             ReasoningInput newInput =
                     new ReasoningInput(newMessages, input.tools(), input.options());
             LOGGER.log(
                     Level.FINE,
-                    "Memory hints injected: agentId={0}, count={1}",
-                    new Object[] {agentId, count});
+                    "Proactive memory hints appended at tail: agentId={0}, session={1}, count={2}",
+                    new Object[] {agentId, sessionId, count});
             return next.apply(newInput);
         } catch (Exception e) {
             LOGGER.log(Level.WARNING, "Memory recall injection exception (skipped)", e);

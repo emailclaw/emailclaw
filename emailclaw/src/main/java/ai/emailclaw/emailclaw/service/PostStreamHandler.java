@@ -267,7 +267,9 @@ final class PostStreamHandler {
                                     memoAutoSync.syncSummary(
                                             agentId,
                                             state.getSummary(),
-                                            sessionInfo.getProjectId()));
+                                            sessionInfo.getProjectId(),
+                                            provider,
+                                            modelId));
             LOGGER.log(
                     Level.FINE,
                     "MEMORY.md synchronization completed: session={0}",

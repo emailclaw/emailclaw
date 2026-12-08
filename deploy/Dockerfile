@@ -64,7 +64,9 @@ RUN set -eux; \
     if [ "$EMAILCLAW_VERSION" = "latest" ]; then \
         DOWNLOAD_URL="https://github.com/${EMAILCLAW_REPO}/releases/latest/download/emailclaw-linux-latest.tar.gz"; \
     else \
-        DOWNLOAD_URL="https://github.com/${EMAILCLAW_REPO}/releases/download/${EMAILCLAW_VERSION}/emailclaw-linux-${EMAILCLAW_VERSION}.tar.gz"; \
+        RELEASE_TAG="v${EMAILCLAW_VERSION#v}"; \
+        BARE_VERSION="${EMAILCLAW_VERSION#v}"; \
+        DOWNLOAD_URL="https://github.com/${EMAILCLAW_REPO}/releases/download/${RELEASE_TAG}/emailclaw-linux-${BARE_VERSION}.tar.gz"; \
     fi; \
     echo "Downloading Emailclaw release package from ${DOWNLOAD_URL}..."; \
     curl -fsSL "${DOWNLOAD_URL}" -o /tmp/emailclaw.tar.gz; \

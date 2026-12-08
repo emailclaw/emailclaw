@@ -305,6 +305,16 @@ public class ToolService {
                     new UserPeerDialecticTool(context.getDialecticUserModelingService(), context));
             LOGGER.info("Registered Honcho query_user_model tool onto agent toolkit.");
         }
+
+        if (context != null
+                && (context.getFts5SearchService() != null
+                        || context.getCuratedMemoryStore() != null)) {
+            agentToolkit.removeTool("memory_save");
+            agentToolkit.removeTool("memory_get");
+            LOGGER.info(
+                    "Removed unbounded default memory_save/memory_get tools in favor of"
+                            + " hard-budgeted Emailclaw MemoryTools.");
+        }
     }
 
     /**

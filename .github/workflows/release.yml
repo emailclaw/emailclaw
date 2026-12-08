@@ -4,49 +4,137 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git tag to release (e.g. v26.11.30)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # =========================================================
-  # 1. Create Draft Release & upload source archive
+  # 1. Validate tag/version, create Draft Release & source zip
   # =========================================================
   prepare_release:
     name: Prepare Draft Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
+      version: ${{ steps.vars.outputs.version }}
       prerelease: ${{ steps.vars.outputs.prerelease }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
-      - name: Extract tag and check pre-release
+      - name: Extract tag, verify POM version, and check pre-release
         id: vars
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          TAG=${GITHUB_REF#refs/tags/}
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]{3,}$ ]]; then
-            echo "prerelease=true" >> $GITHUB_OUTPUT
-            echo "::notice::Detected Pre-Release tag: $TAG"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
-            echo "prerelease=false" >> $GITHUB_OUTPUT
-            echo "::notice::Detected Stable Release tag: $TAG"
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          TAG="${TAG#"${TAG%%[![:space:]]*}"}"
+          TAG="${TAG%"${TAG##*[![:space:]]}"}"
+
+          if [[ ! "$TAG" =~ ^v.+ ]]; then
+            echo "::error::Release tag '$TAG' must start with 'v' (e.g. v26.11.30)."
+            exit 1
           fi
 
-      - name: Build source archive
+          VERSION="${TAG#v}"
+          POM_VERSION="$(python3 -c '
+          import xml.etree.ElementTree as ET
+          root = ET.parse("emailclaw/pom.xml").getroot()
+          ns = root.tag.split("}")[0][1:] if root.tag.startswith("{") else ""
+          el = root.find(f"{{{ns}}}version") if ns else root.find("version")
+          if el is None or not el.text or not el.text.strip():
+              raise SystemExit("Missing <project><version> in emailclaw/pom.xml")
+          print(el.text.strip())
+          ')"
+
+          if [ "$VERSION" != "$POM_VERSION" ]; then
+            echo "::error::Tag version '$VERSION' (from tag '$TAG') does not match emailclaw/pom.xml version '$POM_VERSION'."
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]{1,2}$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Detected Pre-Release tag: $TAG (version: $VERSION)"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Detected Stable Release tag: $TAG (version: $VERSION)"
+          fi
+
+      - name: Build source archive and render release notes
         shell: bash
         run: |
+          set -euo pipefail
+
           TAG="${{ steps.vars.outputs.tag }}"
-          git archive --format=zip --prefix="emailclaw-${TAG}/" -o "emailclaw-source-${TAG}.zip" HEAD
-          if [ "${{ steps.vars.outputs.prerelease }}" = "false" ]; then
-            cp "emailclaw-source-${TAG}.zip" "emailclaw-source-latest.zip"
+          VERSION="${{ steps.vars.outputs.version }}"
+          PRERELEASE="${{ steps.vars.outputs.prerelease }}"
+
+          git archive --format=zip --prefix="emailclaw-${VERSION}/" -o "emailclaw-source-${VERSION}.zip" HEAD
+          if [ "$PRERELEASE" = "false" ]; then
+            cp "emailclaw-source-${VERSION}.zip" "emailclaw-source-latest.zip"
           fi
           ls -lh emailclaw-source-*.zip
+
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DL_BASE="${REPO_URL}/releases/download/${TAG}"
+          cat > release-body.md <<EOF
+          ## Emailclaw ${TAG}
+
+          ### Download (${TAG})
+          - **Linux (.tar.gz)**: [\`emailclaw-linux-${VERSION}.tar.gz\`](${DL_BASE}/emailclaw-linux-${VERSION}.tar.gz)
+          - **Linux (.deb)**: [\`emailclaw-linux-${VERSION}.deb\`](${DL_BASE}/emailclaw-linux-${VERSION}.deb)
+          - **Windows (.exe)**: [\`emailclaw-win-${VERSION}.exe\`](${DL_BASE}/emailclaw-win-${VERSION}.exe)
+          - **macOS (Apple Silicon .dmg)**: [\`emailclaw-mac-${VERSION}.dmg\`](${DL_BASE}/emailclaw-mac-${VERSION}.dmg)
+          - **Source (.zip)**: [\`emailclaw-source-${VERSION}.zip\`](${DL_BASE}/emailclaw-source-${VERSION}.zip)
+          - **Checksums**: [\`SHA256SUMS.txt\`](${DL_BASE}/SHA256SUMS.txt)
+          EOF
+
+          if [ "$PRERELEASE" = "false" ]; then
+            LATEST_BASE="${REPO_URL}/releases/latest/download"
+            cat >> release-body.md <<EOF
+
+          ### Permanent Latest Links
+          - **Linux (.tar.gz)**: [\`emailclaw-linux-latest.tar.gz\`](${LATEST_BASE}/emailclaw-linux-latest.tar.gz)
+          - **Linux (.deb)**: [\`emailclaw-linux-latest.deb\`](${LATEST_BASE}/emailclaw-linux-latest.deb)
+          - **Windows (.exe)**: [\`emailclaw-win-latest.exe\`](${LATEST_BASE}/emailclaw-win-latest.exe)
+          - **macOS (Apple Silicon .dmg)**: [\`emailclaw-mac-latest.dmg\`](${LATEST_BASE}/emailclaw-mac-latest.dmg)
+          - **Source (.zip)**: [\`emailclaw-source-latest.zip\`](${LATEST_BASE}/emailclaw-source-latest.zip)
+          EOF
+          fi
+
+          cat >> release-body.md <<EOF
+
+          ### Resources
+          - **Official Website**: [https://emailclaw.email](https://emailclaw.email)
+          - **Documentation**: See the [README](${REPO_URL}#readme) and [User Manual](${REPO_URL}/blob/main/docs/Emailclaw-User-Manual.md).
+
+          ### Changes
+          EOF
 
       - name: Create Draft Release
         uses: softprops/action-gh-release@v2
@@ -56,21 +144,7 @@ jobs:
           draft: true
           prerelease: ${{ steps.vars.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          body: |
-            ## Emailclaw ${{ steps.vars.outputs.tag }}
-
-            ### Download
-            - **Linux (.tar.gz)**: [`emailclaw-linux-latest.tar.gz`](https://github.com/emailclaw/emailclaw/releases/latest/download/emailclaw-linux-latest.tar.gz)
-            - **Linux (.deb)**: [`emailclaw-linux-latest.deb`](https://github.com/emailclaw/emailclaw/releases/latest/download/emailclaw-linux-latest.deb)
-            - **Windows**: [`emailclaw-win-latest.exe`](https://github.com/emailclaw/emailclaw/releases/latest/download/emailclaw-win-latest.exe)
-            - **macOS**: [`emailclaw-mac-latest.dmg`](https://github.com/emailclaw/emailclaw/releases/latest/download/emailclaw-mac-latest.dmg)
-            - **Source**: [`emailclaw-source-latest.zip`](https://github.com/emailclaw/emailclaw/releases/latest/download/emailclaw-source-latest.zip)
-
-            ### Resources
-            - **Official Website**: [https://emailclaw.email](https://emailclaw.email)
-            - **Documentation**: See the [README](https://github.com/emailclaw/emailclaw#readme) and [User Manual](https://github.com/emailclaw/emailclaw/blob/main/docs/Emailclaw-User-Manual.md).
-
-            ### Changes
+          body_path: release-body.md
           files: |
             emailclaw-source-*.zip
         env:
@@ -83,22 +157,30 @@ jobs:
     name: Build desktop installers (${{ matrix.profile }})
     needs: prepare_release
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             profile: linux
-            ext: deb
-          - os: macos-latest
+          - os: macos-15
             profile: mac
-            ext: dmg
           - os: windows-latest
             profile: windows
-            ext: exe
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare_release.outputs.tag }}
+
+      - name: Ensure Linux packaging dependencies
+        if: matrix.profile == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v fakeroot >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fakeroot)
 
       - name: Setup Java 25
         uses: actions/setup-java@v4
@@ -106,35 +188,57 @@ jobs:
           distribution: temurin
           java-version: 25
           cache: maven
+          cache-dependency-path: emailclaw/pom.xml
 
       - name: Build and package
-        run: mvn -B -P${{ matrix.profile }} package -DskipTests
+        shell: bash
         working-directory: emailclaw
+        run: mvn -B -P${{ matrix.profile }} -Dhttp.keepAlive=false -Dmaven.wagon.http.retryHandler.count=3 package -DskipTests
 
-      - name: Prepare latest release assets
+      - name: Verify and prepare release assets
         shell: bash
         working-directory: emailclaw/target/release
         run: |
-          shopt -s nullglob
+          set -euo pipefail
+
+          PROFILE="${{ matrix.profile }}"
+          VERSION="${{ needs.prepare_release.outputs.version }}"
           IS_PRERELEASE="${{ needs.prepare_release.outputs.prerelease }}"
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            echo "Skipping generation of 'latest' static assets for pre-releases."
-            exit 0
-          fi
 
-          for f in *.exe *.dmg *.deb *.tar.gz; do
-            if [ -f "$f" ] && [[ "$f" != *"-latest-"* ]]; then
-              replaced=$(echo "$f" | sed -E 's/v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?/latest/')
-              if [ "$f" != "$replaced" ]; then
-                cp "$f" "$replaced"
-              fi
-
-              if [[ "$f" == *.exe && "$replaced" != "emailclaw-win-latest.exe" ]]; then cp "$f" "emailclaw-win-latest.exe"; fi
-              if [[ "$f" == *.dmg && "$replaced" != "emailclaw-mac-latest.dmg" ]]; then cp "$f" "emailclaw-mac-latest.dmg"; fi
-              if [[ "$f" == *.deb && "$replaced" != "emailclaw-linux-latest.deb" ]]; then cp "$f" "emailclaw-linux-latest.deb"; fi
-              if [[ "$f" == *.tar.gz && "$replaced" != "emailclaw-linux-latest.tar.gz" ]]; then cp "$f" "emailclaw-linux-latest.tar.gz"; fi
+          require_asset() {
+            local file="$1"
+            if [ ! -s "$file" ]; then
+              echo "::error::Expected installer artifact missing or empty: $file"
+              exit 1
             fi
-          done
+          }
+
+          case "$PROFILE" in
+            linux)
+              require_asset "emailclaw-linux-${VERSION}.deb"
+              require_asset "emailclaw-linux-${VERSION}.tar.gz"
+              if [ "$IS_PRERELEASE" = "false" ]; then
+                cp "emailclaw-linux-${VERSION}.deb" "emailclaw-linux-latest.deb"
+                cp "emailclaw-linux-${VERSION}.tar.gz" "emailclaw-linux-latest.tar.gz"
+              fi
+              ;;
+            mac)
+              require_asset "emailclaw-mac-${VERSION}.dmg"
+              if [ "$IS_PRERELEASE" = "false" ]; then
+                cp "emailclaw-mac-${VERSION}.dmg" "emailclaw-mac-latest.dmg"
+              fi
+              ;;
+            windows)
+              require_asset "emailclaw-win-${VERSION}.exe"
+              if [ "$IS_PRERELEASE" = "false" ]; then
+                cp "emailclaw-win-${VERSION}.exe" "emailclaw-win-latest.exe"
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported matrix profile: $PROFILE"
+              exit 1
+              ;;
+          esac
           ls -lh
 
       - name: Upload installers to Draft Release
@@ -142,33 +246,110 @@ jobs:
         working-directory: emailclaw/target/release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          files=(*.deb *.tar.gz *.dmg *.exe)
+
+          TAG="${{ needs.prepare_release.outputs.tag }}"
+          files=(emailclaw-*.deb emailclaw-*.tar.gz emailclaw-*.dmg emailclaw-*.exe)
           if [ ${#files[@]} -eq 0 ]; then
             echo "::error::No installer files found in emailclaw/target/release"
             exit 1
           fi
-          gh release upload "${{ needs.prepare_release.outputs.tag }}" "${files[@]}" --clobber
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${files[@]}" --clobber; then
+              echo "Uploaded ${#files[@]} asset(s) to $TAG on attempt $attempt."
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to upload release assets after 3 attempts."
+              exit 1
+            fi
+            sleep_seconds=$((attempt * 10))
+            echo "::warning::gh release upload failed (attempt $attempt/3); retrying in ${sleep_seconds}s..."
+            sleep "$sleep_seconds"
+          done
 
   # =========================================================
-  # 3. Publish Release once all platforms succeed
+  # 3. Verify all assets, attach SHA256SUMS.txt & Publish
   # =========================================================
   publish_release:
     name: Publish GitHub Release
     needs: [prepare_release, build_desktop]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
-      - name: Publish Release
+      - name: Verify release assets, generate SHA256SUMS.txt, and publish
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+
+          retry_cmd() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "::error::Command failed after ${max_attempts} attempts: $*"
+                return 1
+              fi
+              local delay=$((attempt * 10))
+              echo "::warning::Command failed (attempt ${attempt}/${max_attempts}), retrying in ${delay}s: $*"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
           TAG="${{ needs.prepare_release.outputs.tag }}"
-          if [ "${{ needs.prepare_release.outputs.prerelease }}" = "true" ]; then
-            gh release edit "$TAG" --draft=false --prerelease --latest=false
-          else
-            gh release edit "$TAG" --draft=false --latest
+          VERSION="${{ needs.prepare_release.outputs.version }}"
+          IS_PRERELEASE="${{ needs.prepare_release.outputs.prerelease }}"
+
+          mkdir -p release-assets
+          retry_cmd gh release download "$TAG" -D release-assets --clobber
+
+          required_assets=(
+            "emailclaw-source-${VERSION}.zip"
+            "emailclaw-linux-${VERSION}.deb"
+            "emailclaw-linux-${VERSION}.tar.gz"
+            "emailclaw-mac-${VERSION}.dmg"
+            "emailclaw-win-${VERSION}.exe"
+          )
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            required_assets+=(
+              "emailclaw-source-latest.zip"
+              "emailclaw-linux-latest.deb"
+              "emailclaw-linux-latest.tar.gz"
+              "emailclaw-mac-latest.dmg"
+              "emailclaw-win-latest.exe"
+            )
           fi
-          
+
+          for asset in "${required_assets[@]}"; do
+            if [ ! -s "release-assets/${asset}" ]; then
+              echo "::error::Missing or empty required release asset: ${asset}"
+              exit 1
+            fi
+          done
+
+          (
+            cd release-assets
+            rm -f SHA256SUMS.txt
+            sha256sum emailclaw-* | sort -k2 > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          retry_cmd gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            retry_cmd gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            retry_cmd gh release edit "$TAG" --draft=false --prerelease=false --latest
+          fi

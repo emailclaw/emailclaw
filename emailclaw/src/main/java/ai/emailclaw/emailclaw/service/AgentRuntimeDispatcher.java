@@ -19,6 +19,7 @@ import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.SecuritySettings;
 import ai.emailclaw.emailclaw.model.SkillInfo;
+import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoryRecallMiddleware;
 import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
@@ -306,7 +307,49 @@ public class AgentRuntimeDispatcher {
                         agentWorkspace);
 
         Toolkit toolkit = toolService.buildToolkit(toolRuntimeContext);
-        if (toolRuntimeContext != null
+        if (toolRuntimeContext != null && toolRuntimeContext.getCuratedMemoryStore() != null) {
+            CuratedMemoryStore.FrozenMemorySnapshot frozen =
+                    toolRuntimeContext
+                            .getCuratedMemoryStore()
+                            .getOrFreezeSessionSnapshot(
+                                    sessionId,
+                                    agent.getId(),
+                                    toolRuntimeContext.getDialecticUserModelingService());
+            if (!frozen.curatedMemoryMarkdown().isBlank()) {
+                CuratedMemoryStore.MemoryBudgetStatus budget = frozen.curatedBudget();
+                String warningAttr =
+                        budget.nearCapacity() ? " status=\"near_capacity_prune_soon\"" : "";
+                sysPrompt +=
+                        String.format(
+                                "\n\n<curated_memory budget=\"%d/%d chars (%d%%)\"%s>\n%s\n"
+                                        + "</curated_memory>",
+                                budget.usedChars(),
+                                budget.maxChars(),
+                                budget.percentUsed(),
+                                warningAttr,
+                                frozen.curatedMemoryMarkdown().strip());
+            }
+            if (!frozen.userPeerMarkdown().isBlank()) {
+                sysPrompt +=
+                        String.format(
+                                "\n\n<user_peer_profile version=\"%d\" budget=\"%d/%d chars\">\n"
+                                        + "%s\n</user_peer_profile>",
+                                frozen.userModelVersion(),
+                                frozen.userPeerMarkdown().length(),
+                                frozen.userModelMaxChars(),
+                                frozen.userPeerMarkdown().strip());
+            }
+            if (!frozen.agentPeerMarkdown().isBlank()) {
+                sysPrompt +=
+                        String.format(
+                                "\n\n<agent_peer_contract version=\"%d\" budget=\"%d/%d chars\">\n"
+                                        + "%s\n</agent_peer_contract>",
+                                frozen.userModelVersion(),
+                                frozen.agentPeerMarkdown().length(),
+                                frozen.agentContractMaxChars(),
+                                frozen.agentPeerMarkdown().strip());
+            }
+        } else if (toolRuntimeContext != null
                 && toolRuntimeContext.getDialecticUserModelingService() != null) {
             DialecticUserModelingService.PeerSnapshot snapshot =
                     toolRuntimeContext.getDialecticUserModelingService().getSnapshot(agent.getId());
@@ -328,23 +371,38 @@ public class AgentRuntimeDispatcher {
             }
         }
         sysPrompt +=
-                "\n\n# Hermes Self-Learning & Progressive Skill Protocol\n"
-                        + "- Progressive Disclosure: Available skills are listed in"
-                        + " `<available_skills>` with metadata only. Call"
-                        + " `load_skill_through_path(skillId, path=\"SKILL.md\")` on demand before"
-                        + " executing a specialized workflow. When a loaded skill references"
-                        + " `~/emailclaw`, expand `~` to the User Home Directory specified in"
-                        + " `# Context Information`.\n"
-                        + "- Live Skill Patching: If a loaded skill contains outdated commands,"
-                        + " missing edge cases, or suboptimal steps, patch it in-place via"
-                        + " `skill_manage(action=\"patch\", name=..., old_string=...,"
-                        + " new_string=...)`.\n"
-                        + "- Experience-to-Skill Creation: After solving a complex multi-step"
-                        + " problem or learning a repeatable user SOP, distill it into a reusable"
-                        + " skill via `skill_manage(action=\"create\", ...)`.\n"
-                        + "- Cross-Session FTS5 & Dialectic Recall: Use `session_search` for"
-                        + " historical conversations, `memory_search` for long-term notes, and"
-                        + " `query_user_model` when resolving situational user preferences.";
+                "\n\n"
+                    + "# Hermes Self-Learning, Three-Tier Cognitive Memory & Progressive Skill"
+                    + " Protocol\n"
+                    + "- Progressive Disclosure: Available skills are listed in"
+                    + " `<available_skills>` with metadata only. Call"
+                    + " `load_skill_through_path(skillId, path=\"SKILL.md\")` on demand before"
+                    + " executing a specialized workflow. When a loaded skill references"
+                    + " `~/emailclaw`, expand `~` to the User Home Directory specified in `#"
+                    + " Context Information`.\n"
+                    + "- Live Skill Patching: If a loaded skill contains outdated commands, missing"
+                    + " edge cases, or suboptimal steps, patch it in-place via"
+                    + " `skill_manage(action=\"patch\", name=..., old_string=...,"
+                    + " new_string=...)`.\n"
+                    + "- Experience-to-Skill Creation: After solving a complex multi-step problem"
+                    + " or learning a repeatable user SOP, distill it into a reusable skill via"
+                    + " `skill_manage(action=\"create\", ...)`.\n"
+                    + "- Layer 2 Hot Memory (Frozen `<curated_memory>`, 2500-char hard budget): Use"
+                    + " `manage_memory(target=\"curated\", action=\"add|replace|remove|list\")` to"
+                    + " keep only durable, high-signal facts. When near capacity, remove or replace"
+                    + " obsolete facts instead of appending.\n"
+                    + "- Layer 2 Warm Memory (`memory_notes`, SQLite FTS5): Use"
+                    + " `save_project_memory` / `manage_memory(target=\"project_note\", ...)` for"
+                    + " project-specific technical details, and `memory_search` / `session_search`"
+                    + " to recall warm memory and historical sessions.\n"
+                    + "- Layer 3 User Model (Frozen `<user_peer_profile>`, 1500-char hard budget):"
+                    + " Use `save_global_preference` or `manage_memory(target=\"user_preference\","
+                    + " ...)` for global user preferences, and `query_user_model` for situational"
+                    + " nuancing.\n"
+                    + "- Prompt Cache Discipline: Injected `<curated_memory>` and"
+                    + " `<user_peer_profile>` blocks stay frozen during the current session so"
+                    + " prefix KV cache remains intact; updates persist immediately on disk and"
+                    + " SQLite for subsequent sessions.";
         sysPrompt +=
                 "\n\n# Task Workspace vs. Mounted Target Project Directories\n"
                         + "- **Task Workspace Directory (`baseDirectory`)**: Emailclaw's managed"
@@ -481,7 +539,9 @@ public class AgentRuntimeDispatcher {
                                 Duration.ofSeconds(Math.max(120, config.getShellCommandTimeout())))
                         .asyncToolRegistry(messageBusService.getAsyncToolRegistry(project.getId()))
                         .disableWebTools()
-                        .compaction(CompactionConfig.builder().build())
+                        .disableMemoryTools()
+                        .disableMemoryHooks()
+                        .compaction(CompactionConfig.builder().flushBeforeCompact(true).build())
                         // Control Agent execution phase (read-only gate + plan_enter/write/exit
                         // tools)
                         .enablePlanMode()

@@ -70,6 +70,20 @@ public final class ToolCatalog {
                         BuiltInToolNames.MOUNT_PROJECT_ADDITIONAL_DIRS,
                         "Mount external target project or reference directories into the current"
                                 + " task workspace"));
+        tools.add(
+                tool(
+                        BuiltInToolNames.MANAGE_MEMORY,
+                        "Manage three-tier persistent memory (add, replace, remove, list) under"
+                                + " hard cognitive budgets"));
+        tools.add(
+                tool(
+                        BuiltInToolNames.SAVE_GLOBAL_PREFERENCE,
+                        "Record a universal user preference into the dialectic User Model"
+                                + " (USER.md)"));
+        tools.add(
+                tool(
+                        BuiltInToolNames.SAVE_PROJECT_MEMORY,
+                        "Record a project-scoped memory note in SQLite FTS5 within scope budget"));
         return tools;
     }
 

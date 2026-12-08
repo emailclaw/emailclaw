@@ -10,80 +10,217 @@
  */
 package ai.emailclaw.emailclaw.service.memory;
 
-import ai.emailclaw.emailclaw.model.ProjectInfo;
-import ai.emailclaw.emailclaw.service.ProjectService;
-import ai.emailclaw.emailclaw.storage.AppPaths;
-import ai.emailclaw.emailclaw.storage.WorkspacePaths;
-import ai.emailclaw.emailclaw.util.FileNameUtils;
+import ai.emailclaw.emailclaw.model.ProviderInfo;
+import ai.emailclaw.emailclaw.storage.AppContext;
+import io.agentscope.core.model.Model;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * MEMORY.md automatic synchronization - after CompactionMiddleware generates a new session summary,
- * synchronizes and writes the summary to the MEMORY.md file in the workspace.
+ * Memory synchronization and compaction merger bridging Layer 1 (Session Compaction / pre-compact
+ * daily flush) into Layer 2 (Warm SQLite FTS5 {@code memory_notes} and Hot curated {@code
+ * MEMORY.md}).
  *
- * <p>When AgentState is saved and its summary changes, this component is responsible for appending the new summary
- * to the timeline in MEMORY.md, allowing the agent to read cross-session long-term memory via file tools.
+ * <p>Replaces unbounded append-only timeline writes with bounded merge-and-compact synthesis inside
+ * {@link CuratedMemoryStore}, preventing {@code MEMORY.md} bloat while keeping searchable
+ * {@code compaction_latest} project notes indexed in SQLite FTS5.
  */
-public class MemoAutoSync {
+public class MemoAutoSync implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(MemoAutoSync.class.getName());
+    private static final String COMPACTION_NOTE_KEY = "compaction_latest";
+    private static final int DAILY_LEDGER_EXCERPT_LIMIT = 2000;
 
-    private final ProjectService projectService;
-    private final Map<String, String> lastSyncedByAgent = new ConcurrentHashMap<>();
+    private final CuratedMemoryStore curatedMemoryStore;
+    private final MemoryService memoryService;
+    private final AppContext appContext;
+    private final ExecutorService executor;
+    private final Map<String, String> lastSyncedByScope = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastDailyLedgerMtimeByAgent = new ConcurrentHashMap<>();
 
-    public MemoAutoSync(ProjectService projectService) {
-        this.projectService = projectService;
-        LOGGER.info("MemoAutoSync initialization completed");
+    /**
+     * Constructs a {@code MemoAutoSync} coordinator with Pure DI.
+     *
+     * @param curatedMemoryStore hard-budgeted curated {@code MEMORY.md} store
+     * @param memoryService warm-tier structured memory service
+     * @param appContext application persistence context
+     */
+    public MemoAutoSync(
+            CuratedMemoryStore curatedMemoryStore,
+            MemoryService memoryService,
+            AppContext appContext) {
+        this.curatedMemoryStore =
+                Objects.requireNonNull(curatedMemoryStore, "curatedMemoryStore must not be null");
+        this.memoryService =
+                Objects.requireNonNull(memoryService, "memoryService must not be null");
+        this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
+        this.executor =
+                Executors.newSingleThreadExecutor(
+                        r -> {
+                            Thread t = new Thread(r, "emailclaw-memo-autosync");
+                            t.setDaemon(true);
+                            return t;
+                        });
+        LOGGER.info("MemoAutoSync initialization completed (merge & compact mode)");
     }
 
     /**
-     * Synchronize memory summary to MEMORY.md.
-     * <p>
-     * Call this method after each AgentState persistence, passing in the current summary.
-     * Write is only executed when the summary is different from the last synchronized value.
+     * Synchronizes a post-compaction session summary into warm SQLite FTS5 and curated hot {@code
+     * MEMORY.md} using deterministic merge/compact rules.
      *
-     * @param agentId The agent ID
-     * @param summary The current session summary
+     * @param agentId agent identifier
+     * @param summary current session compaction summary
+     * @param projectId project identifier (non-null)
      */
     public void syncSummary(String agentId, String summary, String projectId) {
-        if (summary == null || summary.isBlank() || agentId == null) {
+        syncSummary(agentId, summary, projectId, null, null);
+    }
+
+    /**
+     * Synchronizes a post-compaction session summary and any newly flushed daily ledger entries into
+     * warm SQLite FTS5 and curated hot {@code MEMORY.md}, optionally dispatching LLM semantic
+     * consolidation when a provider and model are available.
+     *
+     * @param agentId agent identifier
+     * @param summary current session compaction summary
+     * @param projectId project identifier (non-null)
+     * @param provider optional model provider for LLM consolidation
+     * @param modelId optional model ID for LLM consolidation
+     */
+    public void syncSummary(
+            String agentId,
+            String summary,
+            String projectId,
+            ProviderInfo provider,
+            String modelId) {
+        if (agentId == null || agentId.isBlank()) {
             return;
         }
-        String previous = lastSyncedByAgent.put(agentId, summary);
-        if (summary.equals(previous)) {
+        String normalizedSummary = summary != null ? summary.strip() : "";
+        String scopeKey = agentId + "|" + projectId;
+        boolean summaryChanged =
+                !normalizedSummary.isEmpty()
+                        && !normalizedSummary.equals(lastSyncedByScope.get(scopeKey));
+
+        Path dailyFile =
+                appContext
+                        .workspaceFor(agentId)
+                        .toAbsolutePath()
+                        .normalize()
+                        .resolve("memory")
+                        .resolve(LocalDate.now() + ".md");
+        long dailyMtime = readModifiedMillis(dailyFile);
+        boolean dailyChanged =
+                dailyMtime > 0
+                        && !Long.valueOf(dailyMtime)
+                                .equals(lastDailyLedgerMtimeByAgent.get(agentId));
+
+        if (!summaryChanged && !dailyChanged) {
             return;
         }
 
-        try {
-            ProjectInfo project = projectService.findById(projectId);
-            String baseDirStr = project.getBaseDirectory();
-            Path base = Path.of(FileNameUtils.expandUserHome(baseDirStr));
-            Path baseDir = base.resolve(AppPaths.AGENT_WORKSPACE_DIR);
-            Path memoryMd = baseDir.resolve(agentId).resolve(WorkspacePaths.MEMORY_MD);
-            Files.createDirectories(memoryMd.getParent());
+        if (summaryChanged) {
+            lastSyncedByScope.put(scopeKey, normalizedSummary);
+        }
+        if (dailyChanged) {
+            lastDailyLedgerMtimeByAgent.put(agentId, dailyMtime);
+        }
 
-            String entry = String.format("\n## %s\n\n%s\n", LocalDate.now().toString(), summary);
-
-            if (!Files.exists(memoryMd)) {
-                Files.writeString(
-                        memoryMd,
-                        "# Long-term Memory\n\nAutomatically generated long-term memory file.\n"
-                                + entry,
-                        StandardOpenOption.CREATE);
-            } else {
-                Files.writeString(memoryMd, entry, StandardOpenOption.APPEND);
+        String dailyExcerpt = dailyChanged ? readDailyTail(dailyFile) : "";
+        StringBuilder digest = new StringBuilder();
+        if (!normalizedSummary.isEmpty()) {
+            digest.append(normalizedSummary);
+        }
+        if (!dailyExcerpt.isEmpty()) {
+            if (!digest.isEmpty()) {
+                digest.append("\n");
             }
-
-            LOGGER.log(Level.FINE, "MEMORY.md synchronized: agent={0}", agentId);
-        } catch (IOException e) {
-            LOGGER.log(Level.WARNING, "MEMORY.md synchronization failed: agent=" + agentId, e);
+            digest.append(dailyExcerpt);
         }
+        String digestStr = digest.toString().strip();
+        if (digestStr.isEmpty()) {
+            return;
+        }
+
+        String warmContent =
+                !normalizedSummary.isEmpty()
+                        ? truncateToWarmLimit(normalizedSummary)
+                        : truncateToWarmLimit(dailyExcerpt);
+        if (!warmContent.isEmpty()) {
+            memoryService.saveBoundedNote(
+                    agentId, COMPACTION_NOTE_KEY, warmContent, MemoryScope.PROJECT, projectId);
+        }
+
+        if (provider != null && modelId != null && !modelId.isBlank()) {
+            executor.execute(
+                    () -> {
+                        try {
+                            Model model =
+                                    DialecticUserModelingService.buildChatModel(provider, modelId);
+                            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, model);
+                        } catch (Exception e) {
+                            LOGGER.log(
+                                    Level.WARNING,
+                                    "Async LLM compaction merge failed, falling back"
+                                            + " deterministically: agent="
+                                            + agentId,
+                                    e);
+                            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, null);
+                        }
+                    });
+        } else {
+            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, null);
+        }
+        LOGGER.log(
+                Level.INFO,
+                "Synchronized compaction digest for agent={0}, project={1}",
+                new Object[] {agentId, projectId});
+    }
+
+    @Override
+    public void close() {
+        executor.shutdownNow();
+        LOGGER.info("MemoAutoSync shut down");
+    }
+
+    private static long readModifiedMillis(Path path) {
+        if (!Files.isRegularFile(path)) {
+            return 0L;
+        }
+        try {
+            return Files.getLastModifiedTime(path).toMillis();
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    private static String readDailyTail(Path path) {
+        try {
+            String raw = Files.readString(path, StandardCharsets.UTF_8).strip();
+            if (raw.length() <= DAILY_LEDGER_EXCERPT_LIMIT) {
+                return raw;
+            }
+            return raw.substring(raw.length() - DAILY_LEDGER_EXCERPT_LIMIT);
+        } catch (IOException e) {
+            LOGGER.log(Level.FINE, "Failed to read daily flush ledger: " + path, e);
+            return "";
+        }
+    }
+
+    private static String truncateToWarmLimit(String text) {
+        String stripped = text == null ? "" : text.strip();
+        if (stripped.length() <= MemoryService.MAX_NOTE_CONTENT_CHARS) {
+            return stripped;
+        }
+        return stripped.substring(0, MemoryService.MAX_NOTE_CONTENT_CHARS - 3) + "...";
     }
 }
