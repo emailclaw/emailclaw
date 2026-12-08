@@ -12,6 +12,7 @@ package ai.emailclaw.emailclaw.service;
 
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProjectInfo;
+import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoryService;
 import ai.emailclaw.emailclaw.storage.AppContext;
@@ -64,6 +65,8 @@ public class ToolRuntimeContext {
 
     private DialecticUserModelingService dialecticUserModelingService;
 
+    private final CuratedMemoryStore curatedMemoryStore;
+
     public ToolRuntimeContext(
             AppContext repository,
             AgentService agentService,
@@ -81,6 +84,7 @@ public class ToolRuntimeContext {
                 projectService,
                 memoryService,
                 null,
+                null,
                 null);
     }
 
@@ -94,6 +98,30 @@ public class ToolRuntimeContext {
             MemoryService memoryService,
             Fts5SearchService fts5SearchService,
             DialecticUserModelingService dialecticUserModelingService) {
+        this(
+                repository,
+                agentService,
+                providerService,
+                messageBusService,
+                spawnRegistryService,
+                projectService,
+                memoryService,
+                fts5SearchService,
+                dialecticUserModelingService,
+                null);
+    }
+
+    public ToolRuntimeContext(
+            AppContext repository,
+            AgentService agentService,
+            ProviderService providerService,
+            MessageBusService messageBusService,
+            SpawnRegistryService spawnRegistryService,
+            ProjectService projectService,
+            MemoryService memoryService,
+            Fts5SearchService fts5SearchService,
+            DialecticUserModelingService dialecticUserModelingService,
+            CuratedMemoryStore curatedMemoryStore) {
         this.repository = repository;
         this.agentService = agentService;
         this.providerService = providerService;
@@ -103,6 +131,7 @@ public class ToolRuntimeContext {
         this.memoryService = memoryService;
         this.fts5SearchService = fts5SearchService;
         this.dialecticUserModelingService = dialecticUserModelingService;
+        this.curatedMemoryStore = curatedMemoryStore;
         this.currentAgent = agentService.currentDefault();
         LOGGER.log(
                 Level.INFO,
@@ -146,6 +175,10 @@ public class ToolRuntimeContext {
 
     public DialecticUserModelingService getDialecticUserModelingService() {
         return dialecticUserModelingService;
+    }
+
+    public CuratedMemoryStore getCuratedMemoryStore() {
+        return curatedMemoryStore;
     }
 
     public void refreshForAgent(AgentInfo agent) {

@@ -278,20 +278,20 @@ public final class ProviderCatalog {
                 new ModelReplacement(
                         "kilo",
                         "stepfun/step-3.7-flash:free",
-                        "baidu/ernie-5.5-flash-preview:free",
+                        "nvidia/nemotron-3.5-super-vl:free",
                         "Kilo free tier model upgrade"));
         replacements.add(
                 new ModelReplacement(
                         "kilo",
                         "stepfun/step-5-preview-free",
-                        "baidu/ernie-5.5-flash-preview:free",
+                        "nvidia/nemotron-3.5-super-vl:free",
                         "Kilo free tier model upgrade"));
         replacements.add(
                 new ModelReplacement(
                         "kilo",
-                        "nvidia/nemotron-3.5-super-vl:free",
                         "baidu/ernie-5.5-flash-preview:free",
-                        "Kilo free tier model upgrade"));
+                        "nvidia/nemotron-3.5-super-vl:free",
+                        "baidu/ernie removed"));
         return Collections.unmodifiableList(replacements);
     }
 

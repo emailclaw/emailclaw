@@ -34,11 +34,15 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import tools.jackson.databind.JsonNode;
@@ -66,6 +70,17 @@ public class DialecticUserModelingService implements AutoCloseable {
     private static final Logger LOGGER =
             Logger.getLogger(DialecticUserModelingService.class.getName());
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /** Hard character budget for {@code USER.md} injected into the system prompt. */
+    public static final int USER_PEER_CHAR_BUDGET = 1500;
+
+    /** Hard character budget for {@code PROFILE.md} injected into the system prompt. */
+    public static final int AGENT_PEER_CHAR_BUDGET = 900;
+
+    /** Hard cap on active dialectic claims per agent to prevent unbounded table growth. */
+    public static final int MAX_ACTIVE_CLAIMS_PER_AGENT = 40;
+
+    private static final long MILLIS_PER_DAY = 86_400_000L;
 
     private final DatabaseManager databaseManager;
     private final AppContext appContext;
@@ -132,6 +147,65 @@ public class DialecticUserModelingService implements AutoCloseable {
             String agentPeerMarkdown,
             int version,
             long updatedAt) {}
+
+    /**
+     * Immutable result of an explicit user preference mutation on Layer 3 User Model.
+     *
+     * @param success whether the mutation succeeded
+     * @param message descriptive outcome including budget telemetry
+     * @param usedChars character count of the resulting {@code USER.md} snapshot
+     * @param maxChars hard character ceiling for {@code USER.md}
+     */
+    public record DialecticClaimMutationResult(
+            boolean success, String message, int usedChars, int maxChars) {}
+
+    /**
+     * Immutable summary of a periodic Layer 3 dialectic claim curation sweep.
+     *
+     * @param decayedCount active claims whose confidence was decayed due to inactivity
+     * @param archivedCount claims archived after dropping below threshold or exceeding capacity
+     * @param activeRemaining remaining active claims after curation
+     */
+    public record ClaimCurationStats(int decayedCount, int archivedCount, int activeRemaining) {}
+
+    /**
+     * Enforces a hard character ceiling on rendered Markdown snapshots on complete-line
+     * boundaries, truncating cleanly only when even a single line exceeds {@code maxChars}.
+     *
+     * @param markdown raw markdown snapshot
+     * @param maxChars hard character limit
+     * @return trimmed markdown guaranteed {@code <= maxChars} characters
+     */
+    public static String enforceMarkdownBudget(String markdown, int maxChars) {
+        if (markdown == null || maxChars <= 0) {
+            return "";
+        }
+        String stripped = markdown.strip();
+        if (stripped.length() <= maxChars) {
+            return stripped;
+        }
+        StringBuilder out = new StringBuilder();
+        for (String line : stripped.split("\\R")) {
+            if (line.isBlank() && out.isEmpty()) {
+                continue;
+            }
+            int needed = out.isEmpty() ? line.length() : out.length() + 1 + line.length();
+            if (needed > maxChars) {
+                break;
+            }
+            if (!out.isEmpty()) {
+                out.append('\n');
+            }
+            out.append(line);
+        }
+        if (out.isEmpty()) {
+            if (maxChars <= 3) {
+                return stripped.substring(0, maxChars);
+            }
+            return stripped.substring(0, maxChars - 3) + "...";
+        }
+        return out.toString();
+    }
 
     /**
      * Asynchronously schedules a post-turn dialectic reasoning pass using the agent's configured
@@ -238,7 +312,7 @@ public class DialecticUserModelingService implements AutoCloseable {
                                                context_condition, confidence, evidence_count,
                                                contradiction_count, updated_at
                                         FROM dialectic_claims
-                                        WHERE agent_id = ?
+                                        WHERE agent_id = ? AND state = 'ACTIVE'
                                         ORDER BY confidence DESC, evidence_count DESC
                                         LIMIT ?
                                         """)) {
@@ -422,7 +496,10 @@ public class DialecticUserModelingService implements AutoCloseable {
                 2. If the user's behavior or feedback reinforces an existing claim, increment its confidence.
                 3. If the user's behavior contradicts an existing claim (Antithesis), DO NOT blindly overwrite!
                    Instead, synthesize a context-conditioned claim (Synthesis) explaining WHEN each preference applies.
-                4. Return ONLY valid JSON matching this schema:
+                4. Prune obsolete or redundant details ruthlessly to obey hard character ceilings:
+                   userPeerMarkdown MUST be concise bullets strictly <= 1500 characters;
+                   agentPeerMarkdown MUST be concise bullets strictly <= 900 characters.
+                5. Return ONLY valid JSON matching this schema:
                 {
                   "hasSignal": true,
                   "observedAntithesis": "Brief description of new behavioral signal or correction",
@@ -437,8 +514,8 @@ public class DialecticUserModelingService implements AutoCloseable {
                       "confidence": 0.85
                     }
                   ],
-                  "userPeerMarkdown": "Compact markdown bullet summary (< 300 words) of User Peer traits",
-                  "agentPeerMarkdown": "Compact markdown bullet summary (< 180 words) of Agent Peer collaboration contract"
+                  "userPeerMarkdown": "Compact markdown bullet summary (strictly <= 1500 characters) of User Peer traits",
+                  "agentPeerMarkdown": "Compact markdown bullet summary (strictly <= 900 characters) of Agent Peer collaboration contract"
                 }
                 """;
 
@@ -486,8 +563,12 @@ public class DialecticUserModelingService implements AutoCloseable {
             String observedAntithesis = root.path("observedAntithesis").asText("");
             String reasoningTrace = root.path("reasoningTrace").asText("");
             JsonNode claimsNode = root.path("upsertedClaims");
-            String userMd = root.path("userPeerMarkdown").asText("");
-            String agentMd = root.path("agentPeerMarkdown").asText("");
+            String userMd =
+                    enforceMarkdownBudget(
+                            root.path("userPeerMarkdown").asText(""), USER_PEER_CHAR_BUDGET);
+            String agentMd =
+                    enforceMarkdownBudget(
+                            root.path("agentPeerMarkdown").asText(""), AGENT_PEER_CHAR_BUDGET);
 
             databaseManager.executeTransaction(
                     conn -> {
@@ -566,7 +647,10 @@ public class DialecticUserModelingService implements AutoCloseable {
                     });
 
             if (!userMd.isBlank() || !agentMd.isBlank()) {
-                syncSnapshotToWorkspaceFiles(agentId, userMd, agentMd);
+                syncSnapshotToWorkspaceFiles(
+                        agentId,
+                        userMd.isBlank() ? null : userMd,
+                        agentMd.isBlank() ? null : agentMd);
             }
             LOGGER.log(
                     Level.INFO,
@@ -574,6 +658,469 @@ public class DialecticUserModelingService implements AutoCloseable {
                     new Object[] {agentId, sessionId});
         } catch (Exception e) {
             LOGGER.log(Level.WARNING, "Failed to parse/apply Honcho dialectic synthesis JSON", e);
+        }
+    }
+
+    /**
+     * Records or reinforces an explicit user preference directly inside Layer 3 ({@code
+     * dialectic_claims} and {@code USER.md}) so there is a Single Source of Truth for user
+     * preferences across explicit tool calls and dialectic learning.
+     *
+     * @param agentId agent identifier
+     * @param key concise snake_case preference key (stored as context condition)
+     * @param content preference description
+     * @param sessionId optional active session ID
+     * @return {@link DialecticClaimMutationResult}
+     */
+    public DialecticClaimMutationResult recordExplicitUserPreference(
+            String agentId, String key, String content, String sessionId) {
+        if (agentId == null || agentId.isBlank() || key == null || key.isBlank()) {
+            return new DialecticClaimMutationResult(
+                    false,
+                    "Error: agentId and preference key are required.",
+                    0,
+                    USER_PEER_CHAR_BUDGET);
+        }
+        if (content == null || content.isBlank()) {
+            return new DialecticClaimMutationResult(
+                    false,
+                    "Error: preference content must not be empty.",
+                    getSnapshot(agentId).userPeerMarkdown().length(),
+                    USER_PEER_CHAR_BUDGET);
+        }
+        String cleanKey = key.trim();
+        String statement = content.strip().replace("\r", " ").replace("\n", " ");
+        long now = DateTimeUtils.currentTimeMillis();
+        AtomicReference<String> rebuiltHolder = new AtomicReference<>("");
+        databaseManager.executeTransaction(
+                conn -> {
+                    String existingId = null;
+                    try (PreparedStatement sel =
+                            conn.prepareStatement(
+                                    """
+                                    SELECT id
+                                    FROM dialectic_claims
+                                    WHERE agent_id = ? AND peer_type = 'USER'
+                                      AND dimension = 'EXPLICIT_PREFERENCE'
+                                      AND LOWER(context_condition) = LOWER(?)
+                                      AND state = 'ACTIVE'
+                                    LIMIT 1
+                                    """)) {
+                        sel.setString(1, agentId);
+                        sel.setString(2, cleanKey);
+                        try (ResultSet rs = sel.executeQuery()) {
+                            if (rs.next()) {
+                                existingId = rs.getString("id");
+                            }
+                        }
+                    }
+                    if (existingId != null) {
+                        upsertClaim(
+                                conn,
+                                existingId,
+                                agentId,
+                                sessionId,
+                                "USER",
+                                "EXPLICIT_PREFERENCE",
+                                statement,
+                                cleanKey,
+                                0.95,
+                                now);
+                    } else {
+                        upsertClaim(
+                                conn,
+                                null,
+                                agentId,
+                                sessionId,
+                                "USER",
+                                "EXPLICIT_PREFERENCE",
+                                statement,
+                                cleanKey,
+                                0.95,
+                                now);
+                    }
+                    String userMd =
+                            renderActiveClaimsMarkdown(
+                                    conn, agentId, "USER", USER_PEER_CHAR_BUDGET);
+                    upsertExplicitPeerSnapshot(conn, agentId, userMd, null, now);
+                    rebuiltHolder.set(userMd);
+                });
+        String rebuiltUserMd = rebuiltHolder.get();
+        syncSnapshotToWorkspaceFiles(agentId, rebuiltUserMd, null);
+        LOGGER.log(
+                Level.INFO,
+                "Recorded explicit user preference into Layer 3 User Model: agent={0}, key={1},"
+                        + " userMd={2}/{3} chars",
+                new Object[] {agentId, cleanKey, rebuiltUserMd.length(), USER_PEER_CHAR_BUDGET});
+        return new DialecticClaimMutationResult(
+                true,
+                "Recorded user preference '"
+                        + cleanKey
+                        + "' in Layer 3 User Model. [USER.md Budget: "
+                        + rebuiltUserMd.length()
+                        + "/"
+                        + USER_PEER_CHAR_BUDGET
+                        + " chars].",
+                rebuiltUserMd.length(),
+                USER_PEER_CHAR_BUDGET);
+    }
+
+    /**
+     * Archives matching active User Peer preference claims (by key or substring) and refreshes
+     * {@code USER.md} and {@code dialectic_peer_snapshots}.
+     *
+     * @param agentId agent identifier
+     * @param keyOrText preference key or unique identifying substring
+     * @return {@link DialecticClaimMutationResult}
+     */
+    public DialecticClaimMutationResult removeExplicitUserPreference(
+            String agentId, String keyOrText) {
+        if (agentId == null || agentId.isBlank() || keyOrText == null || keyOrText.isBlank()) {
+            return new DialecticClaimMutationResult(
+                    false,
+                    "Error: agentId and key/oldText are required.",
+                    0,
+                    USER_PEER_CHAR_BUDGET);
+        }
+        String needle = keyOrText.trim();
+        long now = DateTimeUtils.currentTimeMillis();
+        AtomicReference<String> updatedHolder = new AtomicReference<>();
+        databaseManager.executeTransaction(
+                conn -> {
+                    int archived;
+                    try (PreparedStatement ps =
+                            conn.prepareStatement(
+                                    """
+                                    UPDATE dialectic_claims
+                                    SET state = 'ARCHIVED', updated_at = ?
+                                    WHERE agent_id = ? AND peer_type = 'USER'
+                                      AND state = 'ACTIVE'
+                                      AND LOWER(context_condition) = LOWER(?)
+                                    """)) {
+                        ps.setLong(1, now);
+                        ps.setString(2, agentId);
+                        ps.setString(3, needle);
+                        archived = ps.executeUpdate();
+                    }
+                    if (archived == 0 && needle.length() >= 3) {
+                        try (PreparedStatement ps =
+                                conn.prepareStatement(
+                                        """
+                                        UPDATE dialectic_claims
+                                        SET state = 'ARCHIVED', updated_at = ?
+                                        WHERE agent_id = ? AND peer_type = 'USER'
+                                          AND state = 'ACTIVE'
+                                          AND LOWER(thesis_statement) LIKE ?
+                                        """)) {
+                            ps.setLong(1, now);
+                            ps.setString(2, agentId);
+                            ps.setString(3, "%" + needle.toLowerCase(Locale.ROOT) + "%");
+                            archived = ps.executeUpdate();
+                        }
+                    }
+                    if (archived == 0) {
+                        return;
+                    }
+                    String userMd =
+                            renderActiveClaimsMarkdown(
+                                    conn, agentId, "USER", USER_PEER_CHAR_BUDGET);
+                    upsertExplicitPeerSnapshot(conn, agentId, userMd, null, now);
+                    updatedHolder.set(userMd);
+                });
+        String updatedUserMd = updatedHolder.get();
+        if (updatedUserMd == null) {
+            int currentChars = getSnapshot(agentId).userPeerMarkdown().length();
+            return new DialecticClaimMutationResult(
+                    false,
+                    "No active user preference matching '" + needle + "' found in Layer 3.",
+                    currentChars,
+                    USER_PEER_CHAR_BUDGET);
+        }
+        syncSnapshotToWorkspaceFiles(agentId, updatedUserMd, null);
+        LOGGER.log(
+                Level.INFO,
+                "Removed user preference from Layer 3 User Model: agent={0}, key={1},"
+                        + " userMd={2}/{3} chars",
+                new Object[] {agentId, needle, updatedUserMd.length(), USER_PEER_CHAR_BUDGET});
+        return new DialecticClaimMutationResult(
+                true,
+                "Removed matching user preference(s) for '"
+                        + needle
+                        + "'. [USER.md Budget: "
+                        + updatedUserMd.length()
+                        + "/"
+                        + USER_PEER_CHAR_BUDGET
+                        + " chars].",
+                updatedUserMd.length(),
+                USER_PEER_CHAR_BUDGET);
+    }
+
+    /**
+     * Decays unreinforced dialectic claims, archives claims whose confidence drops below threshold
+     * or that overflow {@link #MAX_ACTIVE_CLAIMS_PER_AGENT}, and refreshes bounded {@code USER.md}
+     * and {@code PROFILE.md} snapshots when changes occur.
+     *
+     * @param agentId agent identifier
+     * @param nowEpochMs reference timestamp in epoch millis
+     * @param decayAfterDays inactivity window before confidence decay begins
+     * @param decayFactor multiplicative confidence decay factor per sweep
+     * @param archiveConfidenceThreshold minimum confidence required to stay {@code ACTIVE}
+     * @return {@link ClaimCurationStats}
+     */
+    public ClaimCurationStats curateClaims(
+            String agentId,
+            long nowEpochMs,
+            int decayAfterDays,
+            double decayFactor,
+            double archiveConfidenceThreshold) {
+        if (agentId == null || agentId.isBlank()) {
+            return new ClaimCurationStats(0, 0, 0);
+        }
+        record ActiveClaimRow(
+                String id,
+                String peerType,
+                String dimension,
+                double confidence,
+                int evidenceCount,
+                long lastReinforcedAt) {}
+        long decayCutoff = nowEpochMs - (long) decayAfterDays * MILLIS_PER_DAY;
+        long explicitCutoff = nowEpochMs - (long) decayAfterDays * 3L * MILLIS_PER_DAY;
+
+        List<String> snapshotUpdates = new ArrayList<>(2);
+        AtomicReference<ClaimCurationStats> statsHolder =
+                new AtomicReference<>(new ClaimCurationStats(0, 0, 0));
+        databaseManager.executeTransaction(
+                conn -> {
+                    List<ActiveClaimRow> active = new ArrayList<>();
+                    try (PreparedStatement sel =
+                            conn.prepareStatement(
+                                    """
+                                    SELECT id, peer_type, dimension, confidence,
+                                           evidence_count,
+                                           CASE WHEN last_reinforced_at > 0 THEN last_reinforced_at ELSE updated_at END AS ref_ts
+                                    FROM dialectic_claims
+                                    WHERE agent_id = ? AND state = 'ACTIVE'
+                                    """)) {
+                        sel.setString(1, agentId);
+                        try (ResultSet rs = sel.executeQuery()) {
+                            while (rs.next()) {
+                                active.add(
+                                        new ActiveClaimRow(
+                                                rs.getString("id"),
+                                                rs.getString("peer_type"),
+                                                rs.getString("dimension"),
+                                                rs.getDouble("confidence"),
+                                                rs.getInt("evidence_count"),
+                                                rs.getLong("ref_ts")));
+                            }
+                        }
+                    }
+                    if (active.isEmpty()) {
+                        return;
+                    }
+
+                    Map<String, Double> decayedMap = new LinkedHashMap<>();
+                    List<String> archiveIds = new ArrayList<>();
+                    List<ActiveClaimRow> surviving = new ArrayList<>();
+                    boolean touchedUser = false;
+                    boolean touchedAgent = false;
+
+                    for (ActiveClaimRow row : active) {
+                        boolean isExplicit =
+                                "EXPLICIT_PREFERENCE".equalsIgnoreCase(row.dimension());
+                        boolean stale =
+                                isExplicit
+                                        ? (row.evidenceCount() <= 1
+                                                && row.lastReinforcedAt() < explicitCutoff)
+                                        : (row.lastReinforcedAt() < decayCutoff);
+                        if (stale) {
+                            double newConf = row.confidence() * decayFactor;
+                            if (newConf < archiveConfidenceThreshold) {
+                                archiveIds.add(row.id());
+                                if ("AGENT".equalsIgnoreCase(row.peerType())) {
+                                    touchedAgent = true;
+                                } else {
+                                    touchedUser = true;
+                                }
+                            } else {
+                                decayedMap.put(row.id(), newConf);
+                                surviving.add(
+                                        new ActiveClaimRow(
+                                                row.id(),
+                                                row.peerType(),
+                                                row.dimension(),
+                                                newConf,
+                                                row.evidenceCount(),
+                                                row.lastReinforcedAt()));
+                                if ("AGENT".equalsIgnoreCase(row.peerType())) {
+                                    touchedAgent = true;
+                                } else {
+                                    touchedUser = true;
+                                }
+                            }
+                        } else {
+                            surviving.add(row);
+                        }
+                    }
+
+                    if (surviving.size() > MAX_ACTIVE_CLAIMS_PER_AGENT) {
+                        surviving.sort(
+                                Comparator.comparingDouble(ActiveClaimRow::confidence)
+                                        .thenComparingInt(ActiveClaimRow::evidenceCount)
+                                        .thenComparingLong(ActiveClaimRow::lastReinforcedAt));
+                        int excess = surviving.size() - MAX_ACTIVE_CLAIMS_PER_AGENT;
+                        for (int i = 0; i < excess; i++) {
+                            ActiveClaimRow drop = surviving.get(i);
+                            decayedMap.remove(drop.id());
+                            archiveIds.add(drop.id());
+                            if ("AGENT".equalsIgnoreCase(drop.peerType())) {
+                                touchedAgent = true;
+                            } else {
+                                touchedUser = true;
+                            }
+                        }
+                    }
+
+                    if (!decayedMap.isEmpty()) {
+                        try (PreparedStatement upd =
+                                conn.prepareStatement(
+                                        "UPDATE dialectic_claims SET confidence = ? WHERE"
+                                                + " id = ? AND agent_id = ?")) {
+                            for (Map.Entry<String, Double> e : decayedMap.entrySet()) {
+                                upd.setDouble(1, e.getValue());
+                                upd.setString(2, e.getKey());
+                                upd.setString(3, agentId);
+                                upd.addBatch();
+                            }
+                            upd.executeBatch();
+                        }
+                    }
+
+                    if (!archiveIds.isEmpty()) {
+                        try (PreparedStatement upd =
+                                conn.prepareStatement(
+                                        "UPDATE dialectic_claims SET state = 'ARCHIVED',"
+                                                + " updated_at = ? WHERE id = ? AND"
+                                                + " agent_id = ?")) {
+                            for (String id : archiveIds) {
+                                upd.setLong(1, nowEpochMs);
+                                upd.setString(2, id);
+                                upd.setString(3, agentId);
+                                upd.addBatch();
+                            }
+                            upd.executeBatch();
+                        }
+                    }
+
+                    int remaining = active.size() - archiveIds.size();
+                    if (!decayedMap.isEmpty() || !archiveIds.isEmpty()) {
+                        String newUserMd =
+                                touchedUser
+                                        ? renderActiveClaimsMarkdown(
+                                                conn, agentId, "USER", USER_PEER_CHAR_BUDGET)
+                                        : null;
+                        String newAgentMd =
+                                touchedAgent
+                                        ? renderActiveClaimsMarkdown(
+                                                conn, agentId, "AGENT", AGENT_PEER_CHAR_BUDGET)
+                                        : null;
+                        if (newUserMd != null || newAgentMd != null) {
+                            upsertExplicitPeerSnapshot(
+                                    conn, agentId, newUserMd, newAgentMd, nowEpochMs);
+                            snapshotUpdates.add(newUserMd);
+                            snapshotUpdates.add(newAgentMd);
+                        }
+                    }
+                    statsHolder.set(
+                            new ClaimCurationStats(
+                                    decayedMap.size(), archiveIds.size(), remaining));
+                });
+        ClaimCurationStats stats = statsHolder.get();
+        if (snapshotUpdates.size() == 2) {
+            syncSnapshotToWorkspaceFiles(agentId, snapshotUpdates.get(0), snapshotUpdates.get(1));
+        }
+        if (stats.decayedCount() > 0 || stats.archivedCount() > 0) {
+            LOGGER.log(
+                    Level.INFO,
+                    "Curated dialectic claims for agent={0}: decayed={1}, archived={2},"
+                            + " activeRemaining={3}",
+                    new Object[] {
+                        agentId,
+                        stats.decayedCount(),
+                        stats.archivedCount(),
+                        stats.activeRemaining()
+                    });
+        }
+        return stats;
+    }
+
+    private static String renderActiveClaimsMarkdown(
+            Connection conn, String agentId, String peerType, int maxChars) throws SQLException {
+        List<String> lines = new ArrayList<>();
+        try (PreparedStatement ps =
+                conn.prepareStatement(
+                        """
+                        SELECT thesis_statement, context_condition
+                        FROM dialectic_claims
+                        WHERE agent_id = ? AND peer_type = ? AND state = 'ACTIVE'
+                        ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                        """)) {
+            ps.setString(1, agentId);
+            ps.setString(2, peerType);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String cond = rs.getString("context_condition");
+                    String stmt = rs.getString("thesis_statement");
+                    String bullet =
+                            (cond != null && !cond.isBlank() && !"general".equalsIgnoreCase(cond))
+                                    ? "- [" + cond.strip() + "] " + stmt.strip()
+                                    : "- " + stmt.strip();
+                    lines.add(bullet);
+                }
+            }
+        }
+        return enforceMarkdownBudget(String.join("\n", lines), maxChars);
+    }
+
+    private static void upsertExplicitPeerSnapshot(
+            Connection conn, String agentId, String userMd, String agentMd, long now)
+            throws SQLException {
+        String existingUser = "";
+        String existingAgent = "";
+        try (PreparedStatement sel =
+                conn.prepareStatement(
+                        """
+                        SELECT user_peer_markdown, agent_peer_markdown
+                        FROM dialectic_peer_snapshots
+                        WHERE agent_id = ?
+                        """)) {
+            sel.setString(1, agentId);
+            try (ResultSet rs = sel.executeQuery()) {
+                if (rs.next()) {
+                    existingUser = rs.getString("user_peer_markdown");
+                    existingAgent = rs.getString("agent_peer_markdown");
+                }
+            }
+        }
+        String finalUser = userMd != null ? userMd : existingUser;
+        String finalAgent = agentMd != null ? agentMd : existingAgent;
+        try (PreparedStatement ps =
+                conn.prepareStatement(
+                        """
+                        INSERT INTO dialectic_peer_snapshots
+                            (agent_id, user_peer_markdown, agent_peer_markdown, version, updated_at)
+                        VALUES (?, ?, ?, 1, ?)
+                        ON CONFLICT(agent_id) DO UPDATE SET
+                            user_peer_markdown = excluded.user_peer_markdown,
+                            agent_peer_markdown = excluded.agent_peer_markdown,
+                            version = dialectic_peer_snapshots.version + 1,
+                            updated_at = excluded.updated_at
+                        """)) {
+            ps.setString(1, agentId);
+            ps.setString(2, finalUser != null ? finalUser : "");
+            ps.setString(3, finalAgent != null ? finalAgent : "");
+            ps.setLong(4, now);
+            ps.executeUpdate();
         }
     }
 
@@ -600,6 +1147,8 @@ public class DialecticUserModelingService implements AutoCloseable {
                                 evidence_count = evidence_count + 1,
                                 contradiction_count = CASE WHEN context_condition != ? THEN contradiction_count + 1 ELSE contradiction_count END,
                                 source_session_id = ?,
+                                state = 'ACTIVE',
+                                last_reinforced_at = ?,
                                 updated_at = ?
                             WHERE id = ? AND agent_id = ?
                             """)) {
@@ -609,8 +1158,9 @@ public class DialecticUserModelingService implements AutoCloseable {
                 ps.setString(4, condition);
                 ps.setString(5, sessionId);
                 ps.setLong(6, now);
-                ps.setString(7, existingId);
-                ps.setString(8, agentId);
+                ps.setLong(7, now);
+                ps.setString(8, existingId);
+                ps.setString(9, agentId);
                 if (ps.executeUpdate() > 0) {
                     return;
                 }
@@ -621,8 +1171,8 @@ public class DialecticUserModelingService implements AutoCloseable {
                         """
                         INSERT INTO dialectic_claims
                             (id, agent_id, peer_type, dimension, thesis_statement, context_condition,
-                             confidence, evidence_count, contradiction_count, supporting_quotes, source_session_id, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '[]', ?, ?, ?)
+                             confidence, evidence_count, contradiction_count, supporting_quotes, source_session_id, state, last_reinforced_at, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, '[]', ?, 'ACTIVE', ?, ?, ?)
                         """)) {
             ps.setString(1, UuidUtils.randomUUIDv7().toString());
             ps.setString(2, agentId);
@@ -634,6 +1184,7 @@ public class DialecticUserModelingService implements AutoCloseable {
             ps.setString(8, sessionId);
             ps.setLong(9, now);
             ps.setLong(10, now);
+            ps.setLong(11, now);
             ps.executeUpdate();
         }
     }
@@ -642,20 +1193,24 @@ public class DialecticUserModelingService implements AutoCloseable {
         try {
             Path workspace = appContext.workspaceFor(agentId);
             Files.createDirectories(workspace);
-            if (userMd != null && !userMd.isBlank()) {
+            if (userMd != null) {
                 Path userFile = workspace.resolve("USER.md");
                 String content =
                         "# USER PEER DIALECTIC PROFILE (Honcho Synthesis)\n\n"
-                                + userMd.strip()
+                                + (userMd.isBlank()
+                                        ? "(No active user preferences recorded yet)"
+                                        : userMd.strip())
                                 + "\n";
                 Files.writeString(userFile, content, StandardCharsets.UTF_8);
             }
-            if (agentMd != null && !agentMd.isBlank()) {
+            if (agentMd != null) {
                 Path profileFile = workspace.resolve(WorkspacePaths.PROFILE_MD);
                 String content =
-                        "# AGENT PEER COLLABORATION CONTRACT (Honcho Synthesis)\n\n"
-                                + agentMd.strip()
-                                + "\n";
+                        agentMd.isBlank()
+                                ? "# PROFILE\n\nIdentity and user profile.\n"
+                                : "# AGENT PEER COLLABORATION CONTRACT (Honcho Synthesis)\n\n"
+                                        + agentMd.strip()
+                                        + "\n";
                 Files.writeString(profileFile, content, StandardCharsets.UTF_8);
             }
             LOGGER.log(

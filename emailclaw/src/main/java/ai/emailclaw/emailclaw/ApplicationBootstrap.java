@@ -52,8 +52,10 @@ import ai.emailclaw.emailclaw.service.ToolResultDiffMiddleware;
 import ai.emailclaw.emailclaw.service.ToolRuntimeContext;
 import ai.emailclaw.emailclaw.service.ToolService;
 import ai.emailclaw.emailclaw.service.WakeupDispatcherService;
+import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoAutoSync;
+import ai.emailclaw.emailclaw.service.memory.MemoryCuratorService;
 import ai.emailclaw.emailclaw.service.memory.MemoryRecallMiddleware;
 import ai.emailclaw.emailclaw.service.memory.MemoryService;
 import ai.emailclaw.emailclaw.service.memory.ProactiveMemoryTrigger;
@@ -169,7 +171,10 @@ public final class ApplicationBootstrap {
             Fts5SearchService fts5SearchService,
             DialecticUserModelingService dialecticUserModelingService,
             ExperienceReflectionService experienceReflectionService,
-            EmailclawSkillCuratorService skillCuratorService) {}
+            EmailclawSkillCuratorService skillCuratorService,
+            CuratedMemoryStore curatedMemoryStore,
+            MemoryCuratorService memoryCuratorService,
+            MemoAutoSync memoAutoSync) {}
 
     /**
      * Execute the complete core application initialization and assembly process.
@@ -261,6 +266,7 @@ public final class ApplicationBootstrap {
         MessageBusService messageBusService = new MessageBusService(projectService);
         SpawnRegistryService spawnRegistryService = new SpawnRegistryService(databaseManager);
         MemoryService memoryService = new MemoryService(sqliteMemoryRepository, projectService);
+        CuratedMemoryStore curatedMemoryStore = new CuratedMemoryStore(repository);
         Fts5SearchService fts5SearchService = new Fts5SearchService(databaseManager);
         DialecticUserModelingService dialecticUserModelingService =
                 new DialecticUserModelingService(databaseManager, repository);
@@ -274,7 +280,8 @@ public final class ApplicationBootstrap {
                         projectService,
                         memoryService,
                         fts5SearchService,
-                        dialecticUserModelingService);
+                        dialecticUserModelingService,
+                        curatedMemoryStore);
         PluginRegistry pluginRegistry = new PluginRegistry();
         McpService mcpService = new McpService(repository);
 
@@ -351,7 +358,14 @@ public final class ApplicationBootstrap {
                 new PlanToHintMiddleware(planService, planHintCache);
         MemoryRecallMiddleware memoryRecallMiddleware =
                 new MemoryRecallMiddleware(memoryService, toolRuntimeContext);
-        MemoAutoSync memoAutoSync = new MemoAutoSync(projectService);
+        MemoAutoSync memoAutoSync = new MemoAutoSync(curatedMemoryStore, memoryService, repository);
+        MemoryCuratorService memoryCuratorService =
+                new MemoryCuratorService(
+                        repository,
+                        sqliteMemoryRepository,
+                        curatedMemoryStore,
+                        dialecticUserModelingService,
+                        providerService);
         List<String> allAgentIds = agentService.list().stream().map(a -> a.getId()).toList();
         ProactiveMemoryTrigger proactiveTrigger =
                 new ProactiveMemoryTrigger(memoryService, messageBusService, projectService);
@@ -473,7 +487,10 @@ public final class ApplicationBootstrap {
                 fts5SearchService,
                 dialecticUserModelingService,
                 experienceReflectionService,
-                skillCuratorService);
+                skillCuratorService,
+                curatedMemoryStore,
+                memoryCuratorService,
+                memoAutoSync);
     }
 
     /**
@@ -701,6 +718,12 @@ public final class ApplicationBootstrap {
         LOGGER.info("Closing application, executing cleanup tasks...");
         if (result.skillCuratorService() != null) {
             result.skillCuratorService().close();
+        }
+        if (result.memoryCuratorService() != null) {
+            result.memoryCuratorService().close();
+        }
+        if (result.memoAutoSync() != null) {
+            result.memoAutoSync().close();
         }
         if (result.experienceReflectionService() != null) {
             result.experienceReflectionService().close();

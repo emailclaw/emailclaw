@@ -18,7 +18,9 @@ DESKTOP_DIR="$HOME/.local/share/applications"
 if [ "$VERSION" = "latest" ]; then
     DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/emailclaw-linux-latest.tar.gz"
 else
-    DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/emailclaw-linux-${VERSION}.tar.gz"
+    RELEASE_TAG="v${VERSION#v}"
+    BARE_VERSION="${VERSION#v}"
+    DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/emailclaw-linux-${BARE_VERSION}.tar.gz"
 fi
 
 # Visual styling

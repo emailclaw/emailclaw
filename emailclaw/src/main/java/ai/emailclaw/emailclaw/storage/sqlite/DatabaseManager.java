@@ -38,7 +38,7 @@ public class DatabaseManager implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(DatabaseManager.class.getName());
     private static final int VALIDATION_TIMEOUT_SECONDS = 2;
     private static final long IDLE_CHECK_THRESHOLD_MS = 10_000L;
-    private static final int TARGET_SCHEMA_VERSION = 6;
+    private static final int TARGET_SCHEMA_VERSION = 7;
 
     private final Path databasePath;
     private final String jdbcUrl;
@@ -442,6 +442,9 @@ public class DatabaseManager implements AutoCloseable {
                         }
                         if (currentVersion < 6) {
                             migrateToV6(conn);
+                        }
+                        if (currentVersion < 7) {
+                            migrateToV7(conn);
                         }
                     });
             schemaInitialized.set(true);
@@ -876,6 +879,69 @@ public class DatabaseManager implements AutoCloseable {
                 "Add Hermes FTS5 CJK session/memory search tables and Honcho dialectic user"
                         + " modeling tables");
         LOGGER.info("Schema migration to V6 completed successfully.");
+    }
+
+    /**
+     * Applies the V7 schema migration adding memory access telemetry, lifecycle state, and
+     * dialectic claim decay tracking columns for the Hermes three-tier cognitive memory curator.
+     *
+     * @param conn active connection within transaction
+     * @throws SQLException on DDL error
+     */
+    private void migrateToV7(Connection conn) throws SQLException {
+        LOGGER.info(
+                "Applying schema migration to V7 (memory_notes telemetry/lifecycle & dialectic"
+                        + " claims decay)...");
+        try (Statement stmt = conn.createStatement()) {
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE memory_notes ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE memory_notes ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT"
+                            + " 0;");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE memory_notes ADD COLUMN state VARCHAR(32) NOT NULL DEFAULT"
+                            + " 'ACTIVE';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE dialectic_claims ADD COLUMN state VARCHAR(32) NOT NULL DEFAULT"
+                            + " 'ACTIVE';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE dialectic_claims ADD COLUMN last_reinforced_at INTEGER NOT NULL"
+                            + " DEFAULT 0;");
+            stmt.execute(
+                    "UPDATE memory_notes SET last_accessed_at = updated_at WHERE last_accessed_at"
+                            + " = 0;");
+            stmt.execute(
+                    "UPDATE dialectic_claims SET last_reinforced_at = updated_at WHERE"
+                            + " last_reinforced_at = 0;");
+            stmt.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_memory_notes_state ON memory_notes (agent_id,"
+                            + " state, last_accessed_at DESC);");
+            stmt.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dialectic_claims_state ON dialectic_claims"
+                            + " (agent_id, state, confidence DESC);");
+        }
+        recordSchemaVersion(
+                conn,
+                7,
+                "Add memory_notes access telemetry/lifecycle state and dialectic_claims decay"
+                        + " columns");
+        LOGGER.info("Schema migration to V7 completed successfully.");
+    }
+
+    private static void addColumnIfMissing(Statement stmt, String alterSql) {
+        try {
+            stmt.execute(alterSql);
+        } catch (SQLException e) {
+            LOGGER.log(
+                    Level.FINE,
+                    "Column already exists or skipped during migration: {0}",
+                    e.getMessage());
+        }
     }
 
     /**

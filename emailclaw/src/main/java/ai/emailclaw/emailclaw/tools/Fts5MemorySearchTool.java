@@ -92,10 +92,33 @@ public class Fts5MemorySearchTool {
                                     Level.INFO,
                                     "Tool memory_search invoked: agent={0}, project={1}, query={2}",
                                     new Object[] {agentId, projectId, query});
+                            List<String> curatedMatches =
+                                    (runtimeContext != null
+                                                    && runtimeContext.getCuratedMemoryStore()
+                                                            != null
+                                                    && !agentId.isBlank())
+                                            ? runtimeContext
+                                                    .getCuratedMemoryStore()
+                                                    .searchEntries(agentId, query)
+                                            : List.of();
                             List<MemorySearchHit> hits =
                                     searchService.searchMemories(query, agentId, projectId, limit);
-                            return ToolResultBlock.text(
-                                    searchService.formatMemoryHitsForTool(query, hits));
+                            if (curatedMatches.isEmpty()) {
+                                return ToolResultBlock.text(
+                                        searchService.formatMemoryHitsForTool(query, hits));
+                            }
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("### Curated Hot Memory (MEMORY.md) Matches (")
+                                    .append(curatedMatches.size())
+                                    .append(")\n");
+                            for (String match : curatedMatches) {
+                                sb.append("- ").append(match).append("\n");
+                            }
+                            if (!hits.isEmpty()) {
+                                sb.append("\n")
+                                        .append(searchService.formatMemoryHitsForTool(query, hits));
+                            }
+                            return ToolResultBlock.text(sb.toString().stripTrailing());
                         })
                 .subscribeOn(Schedulers.boundedElastic());
     }
