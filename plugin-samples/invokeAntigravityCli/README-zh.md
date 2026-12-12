@@ -91,7 +91,8 @@ Agent 将自动在后台启动无头进程并获取结构化结果进行解析�
   "enabled": true,
   "pluginConfig": {
     "cli_path": "agy",
-    "default_timeout": 300,
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
     "dangerously_skip_permissions": true
   }
 }
@@ -99,7 +100,8 @@ Agent 将自动在后台启动无头进程并获取结构化结果进行解析�
 
 ### 4.3 字段说明
 - `cli_path`：Antigravity CLI 可执行文件命令或路径（默认 `"agy"`；若未配置环境变量可填写绝对路径如 `"/usr/local/bin/agy"`）。
-- `default_timeout`：默认超时上限（单位：秒，默认 `300`）。
+- `default_timeout`：默认硬超时上限（单位：秒，默认 `1800`，在 Emailclaw 会话内运行时自动继承 `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()`）。
+- `default_idle_timeout`：默认无活动空闲超时（单位：秒，默认 `180`，连续未收到任何 `stream-json` 事件达到该时长即判定卡死）。
 - `dangerously_skip_permissions`：是否自动传递 `--dangerously-skip-permissions`（默认 `true`，无头自动化必备）。
 
 ---
@@ -108,21 +110,24 @@ Agent 将自动在后台启动无头进程并获取结构化结果进行解析�
 
 | 参数名 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **是** | - | 发送给 Antigravity CLI 的任务 Prompt（默认自动附加 `--output-format json` 返回包含 `conversation_id` 的结构化 JSON）。 |
+| `prompt` | String | **是** | - | 发送给 Antigravity CLI 的任务 Prompt（默认自动附加 `--output-format stream-json` 流式返回 NDJSON 事件及 `conversation_id`）。 |
 | `cli_path` | String | 否 | `"agy"` | `agy` 可执行文件路径覆盖。 |
 | `working_directory` | String | 否 | 当前工程目录 / `.` | CLI 进程执行工作目录。 |
 | `model` | String | 否 | `null` | 可选的当前 CLI 会话模型覆盖（映射为 `--model`，如 `gemini-2.5-pro`），为空时使用 `agy` 默认模型。 |
 | `effort` | String | 否 | `null` | 可选的当前 CLI 会话推理强度（映射为 `--effort`，可选值：`low`、`medium`、`high`、`xhigh`、`max`），为空时使用 `agy` 默认强度。 |
-| `timeout_seconds` | Integer | 否 | `300` | 单次执行超时时间（秒）。 |
+| `timeout_seconds` | Integer | 否 | `1800`（或继承 Agent 配置） | 单次执行总硬超时上限（秒）。未显式传入时自动继承 `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()`。 |
+| `idle_timeout_seconds` | Integer | 否 | `180` | 无任何 `stream-json` 事件活动的空闲超时上限（秒）。 |
 | `dangerously_skip_permissions` | Boolean | 否 | `true` | 是否跳过交互权限。 |
-| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--verbose`）。新开 session 时请勿在其中传入 `-c`、`--continue` 或 `--conversation`。 |
-| `continue_last_session` | Boolean | 否 | `true` | 当未提供 `conversation` 时，是否继续最近一次会话（`-c` / `--continue`）。新开 session 时请设为 `false` 且不传 `conversation`。 |
-| `conversation` | String | 否 | `null` | 可选的历史 `agy` 会话 ID，映射为 `--conversation <ID>`（Resume a previous conversation by ID），优先级高于 `-c`/`--continue`；新开 session 时省略。 |
+| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--verbose`）。除非用户明确要求，请勿传入 `-c` 或 `--continue`。 |
+| `continue_last_session` | Boolean | 否 | `false` | 是否传递 `-c`/`--continue` 续接全局最近一次外部 `agy` 会话。默认为 `false` 以确保严格的项目/会话隔离；仅当用户明确要求使用 `-c` 时设为 `true`。 |
+| `conversation` | String | 否 | `null` | 可选的当前 Emailclaw 会话历史 `agy` 会话 ID，映射为 `--conversation <ID>`（Resume a previous conversation by ID），优先级高于 `-c`/`--continue`。 |
+| `new_session` | Boolean | 否 | `false` | 设为 `true` 时强制开启全新隔离的 `agy` 会话，即使当前 Emailclaw 会话已有缓存的 `conversation_id`。 |
 
-### 会话（Session）传递规则
-1. **用户要求新开 session**：不传递 `-c`、`--continue`、`--conversation`（设置 `continue_last_session=false` 且省略 `conversation`）。
-2. **用户未要求新开 session 且历史中存在 `agy` 传递的 session ID**：通过 `conversation` 传递 `--conversation <ID>` 恢复指定会话。
-3. **用户未要求新开 session 且历史中无 session ID**：保持 `continue_last_session=true`，附加 `-c`（等效于 `--continue`）。
+### 会话隔离与双层超时规则
+1. **新项目/新会话严格隔离**：当 Emailclaw 新项目或新会话首次调用 `invokeAntigravityCli` 且无历史 `agy` `conversation_id` 时，默认不传递 `-c`、`--continue` 或 `--conversation`，彻底避免跨项目上下文污染和冷缓存 token 惩罚。
+2. **同会话自动续接与即时缓存**：在收到第一条含 `conversation_id` 的 `stream-json` 事件时即刻按 `projectId::sessionId` 缓存，同一会话后续调用或超时重试均自动通过 `--conversation <ID>` 续接。
+3. **显式 `-c` 与 `new_session`**：仅当用户明确要求续接外部会话时才将 `continue_last_session` 设为 `true`（传入 `-c`）；设置 `new_session=true` 可显式重置并新开会话。
+4. **双层超时与优雅退出**：任意 `stream-json` 事件均会刷新 `idle_timeout_seconds` 心跳窗口，同时受 `timeout_seconds` 总硬超时保护。超时发生时先发 `process.destroy()`（`SIGTERM`）宽限 5 秒后再兜底 `destroyForcibly()`（`SIGKILL`），并一并返回已捕获的 `conversation_id` 与最后阶段摘要（`last_stage_summary`）。
 
 ---
 

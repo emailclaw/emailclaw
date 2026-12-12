@@ -102,19 +102,29 @@ public class InvokeOpencodeCliPlugin extends AbstractToolPlugin {
                         "General"),
                 new ConfigFieldDescriptor(
                         "default_timeout",
-                        "Default Timeout (Seconds)",
+                        "Default Hard Timeout (Seconds)",
                         ConfigFieldDescriptor.FieldType.INTEGER,
                         false,
-                        300,
-                        "Default execution timeout in seconds.",
+                        InvokeOpencodeCliTool.DEFAULT_TIMEOUT_SECONDS,
+                        "Default hard execution timeout ceiling in seconds.",
+                        "General"),
+                new ConfigFieldDescriptor(
+                        "default_idle_timeout",
+                        "Default Idle Timeout (Seconds)",
+                        ConfigFieldDescriptor.FieldType.INTEGER,
+                        false,
+                        InvokeOpencodeCliTool.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        "Default idle timeout without streaming activity in seconds.",
                         "General"),
                 new ConfigFieldDescriptor(
                         "continue_last_session",
                         "Continue Last Session",
                         ConfigFieldDescriptor.FieldType.BOOLEAN,
                         false,
-                        true,
-                        "Whether to continue the last session by default (--continue).",
+                        false,
+                        "Whether to continue the last global CLI session by default (--continue)."
+                                + " Disabled by default to preserve strict project/session"
+                                + " isolation.",
                         "General"));
     }
 }

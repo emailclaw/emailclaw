@@ -55,8 +55,8 @@ public final class ToolCatalog {
         tools.add(
                 tool(
                         BuiltInToolNames.INVOKE_ANTIGRAVITY_CLI,
-                        "Invoke Antigravity CLI in headless print mode to execute agent tasks and"
-                                + " return structured JSON results"));
+                        "Invoke Antigravity CLI in headless stream-json mode with session"
+                                + " isolation and dual-layer timeouts"));
         tools.add(
                 tool(
                         BuiltInToolNames.VIEW_TEXT_FILE,

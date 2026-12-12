@@ -229,14 +229,30 @@ public class CronJobService implements AutoCloseable {
     }
 
     /**
+     * Determines whether the scheduled task is configured to reuse its target session context
+     * across executions. Defaults to {@code false} (isolated fresh session per run).
+     *
+     * @param spec Cron job specification
+     * @return {@code true} only when {@code runtime.shareSession} is explicitly enabled
+     */
+    private static boolean isShareSessionEnabled(CronJobSpec spec) {
+        return spec != null
+                && spec.runtime() != null
+                && Boolean.TRUE.equals(spec.runtime().shareSession());
+    }
+
+    /**
      * Parse and complete the task session (ChatSessionInfo) associated with the job.
      *
-     * <p>If {@code spec.taskId} is empty or {@code default}, a new task will be created
-     * automatically based on the job name (ID will be UUID v7), and the taskId will be written back to the spec.
+     * <p>When {@code runtime.shareSession} is {@code false} (the default), each execution creates
+     * an isolated fresh session so no anchor task session needs to be pre-created. When {@code
+     * runtime.shareSession} is {@code true} and {@code spec.taskId} is empty or {@code default}, a
+     * shared task session is automatically created based on the job name (ID will be UUID v7), and
+     * the taskId is written back to the spec.
      *
      * @param spec    Cron job spec to be saved
      * @param agentId Current agent ID
-     * @return Job spec with completed taskId
+     * @return Job spec with completed taskId when sharing sessions, or unchanged spec otherwise
      */
     public CronJobSpec resolveTask(CronJobSpec spec, String agentId) {
         LOGGER.log(
@@ -249,6 +265,14 @@ public class CronJobService implements AutoCloseable {
                     Level.FINE,
                     "Target task specified, skipping auto-creation: taskId={0}",
                     targetTaskId);
+            return spec;
+        }
+        if (!isShareSessionEnabled(spec)) {
+            LOGGER.log(
+                    Level.FINE,
+                    "Isolated session mode (shareSession=false), skipping auto-creation of shared"
+                            + " task session: job={0}",
+                    spec.name());
             return spec;
         }
         // Need to automatically create an associated Session
@@ -768,6 +792,7 @@ public class CronJobService implements AutoCloseable {
             }
             ProviderInfo provider = chatService.resolveEffectiveProvider(agent);
             String modelId = chatService.resolveEffectiveModelId(agent, provider);
+            boolean shareSession = isShareSessionEnabled(spec);
             String resolvedTaskId = spec.taskId();
             if ((resolvedTaskId == null
                             || resolvedTaskId.isBlank()
@@ -779,23 +804,37 @@ public class CronJobService implements AutoCloseable {
                 resolvedTaskId = spec.dispatch().target().sessionId().trim();
             }
             final String targetTaskId = resolvedTaskId;
+            ChatSessionInfo originSession = null;
             if (targetTaskId != null
                     && !targetTaskId.isBlank()
                     && !"default".equals(targetTaskId)) {
-                // Fetch the existing ChatSessionInfo
-                List<ChatSessionInfo> existingSessions = chatService.sessions(agent.getId());
-                ChatSessionInfo task =
-                        existingSessions.stream()
-                                .filter(t -> targetTaskId.equals(t.getId()))
-                                .findFirst()
-                                .orElse(null);
-                if (task != null) {
-                    session = task;
-                } else {
+                originSession = chatService.findSession(targetTaskId);
+                if (originSession == null) {
+                    List<ChatSessionInfo> existingSessions = chatService.sessions(agent.getId());
+                    originSession =
+                            existingSessions.stream()
+                                    .filter(t -> targetTaskId.equals(t.getId()))
+                                    .findFirst()
+                                    .orElse(null);
+                }
+            }
+            if (shareSession) {
+                if (originSession != null) {
+                    session = originSession;
                     LOGGER.log(
-                            Level.WARNING,
-                            "Target task session not found, creating new session: taskId={0}",
-                            targetTaskId);
+                            Level.INFO,
+                            "Scheduled task reusing shared target session (shareSession=true):"
+                                    + " jobId={0}, sessionId={1}",
+                            new Object[] {jobId, session.getId()});
+                } else {
+                    if (targetTaskId != null
+                            && !targetTaskId.isBlank()
+                            && !"default".equals(targetTaskId)) {
+                        LOGGER.log(
+                                Level.WARNING,
+                                "Target task session not found, creating new session: taskId={0}",
+                                targetTaskId);
+                    }
                     session =
                             chatService.newSession(
                                     agent.getId(),
@@ -804,14 +843,34 @@ public class CronJobService implements AutoCloseable {
                                     resolvedProjectId);
                 }
             } else {
+                String isolatedSessionName =
+                        (spec.name() != null && !spec.name().isBlank())
+                                ? spec.name()
+                                : (originSession != null ? originSession.getName() : "");
                 session =
                         chatService.newSession(
                                 agent.getId(),
                                 ChatSessionInfo.KIND_TASK,
-                                spec.name(),
+                                isolatedSessionName,
                                 resolvedProjectId);
+                if (originSession != null
+                        && originSession.getDescription() != null
+                        && originSession.getDescription().startsWith("originMailboxId=")) {
+                    session.setDescription(originSession.getDescription());
+                }
+                LOGGER.log(
+                        Level.INFO,
+                        "Scheduled task created isolated execution session (shareSession=false):"
+                                + " jobId={0}, sessionId={1}, originSessionId={2}",
+                        new Object[] {
+                            jobId,
+                            session.getId(),
+                            originSession != null ? originSession.getId() : "none"
+                        });
             }
-            // Determine effective channel and target user
+            // Determine effective channel and target user using originSession for routing when
+            // running in isolated mode
+            ChatSessionInfo routingSource = originSession != null ? originSession : session;
             String dispatchChannel = spec.dispatch() != null ? spec.dispatch().channel() : null;
             String dispatchUserId =
                     (spec.dispatch() != null && spec.dispatch().target() != null)
@@ -822,9 +881,9 @@ public class CronJobService implements AutoCloseable {
                     || ChannelIds.CONSOLE.equals(dispatchChannel)) {
                 // If the target task session originated from a specific channel (e.g. emailclaw),
                 // preserve it
-                if (session.getChannel() != null
-                        && !SessionDefaults.DEFAULT_CHANNEL.equals(session.getChannel())) {
-                    dispatchChannel = session.getChannel();
+                if (routingSource.getChannel() != null
+                        && !SessionDefaults.DEFAULT_CHANNEL.equals(routingSource.getChannel())) {
+                    dispatchChannel = routingSource.getChannel();
                 } else if (dispatchUserId != null && dispatchUserId.contains("@")) {
                     dispatchChannel = ChannelIds.EMAILCLAW;
                 } else {
@@ -834,14 +893,18 @@ public class CronJobService implements AutoCloseable {
             session.setChannel(dispatchChannel);
             if (dispatchUserId != null && !dispatchUserId.isBlank()) {
                 session.setUserId(dispatchUserId);
+            } else if (routingSource.getUserId() != null
+                    && !routingSource.getUserId().isBlank()
+                    && !SessionDefaults.LOCAL_USER_ID.equals(routingSource.getUserId())) {
+                session.setUserId(routingSource.getUserId());
             } else if (ChannelIds.CONSOLE.equals(session.getChannel())) {
                 session.setUserId(SessionDefaults.LOCAL_USER_ID);
             }
             chatService.updateSession(session);
             LOGGER.log(
                     Level.INFO,
-                    "Scheduled task session set up: channel={0}, userId={1}",
-                    new Object[] {session.getChannel(), session.getUserId()});
+                    "Scheduled task session set up: channel={0}, userId={1}, shareSession={2}",
+                    new Object[] {session.getChannel(), session.getUserId(), shareSession});
             String prompt = spec.inputPrompt() != null ? spec.inputPrompt().trim() : "";
             if (prompt.isBlank()
                     && session != null

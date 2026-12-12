@@ -94,14 +94,18 @@ opencode run "解释一下 main.py 这个文件的作用"
   "enabled": true,
   "pluginConfig": {
     "cli_path": "opencode",
-    "default_timeout": 300
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
+    "continue_last_session": false
   }
 }
 ```
 
 ### 4.3 字段说明
 - `cli_path`：OpenCode CLI 可执行文件命令或路径（默认 `"opencode"`；若未配置环境变量可填写绝对路径如 `"/usr/local/bin/opencode"`）。
-- `default_timeout`：默认超时上限（单位：秒，默认 `300`）。
+- `default_timeout`：默认硬超时上限（单位：秒，默认 `1800`；未显式传参时自动继承当前 Agent 的 `taskExecutionTimeoutSeconds`）。
+- `default_idle_timeout`：无任何 NDJSON 流式事件活动的空闲超时阈值（单位：秒，默认 `180`）。
+- `continue_last_session`：是否默认传递 `--continue` 续接全局最近会话（默认 `false`，确保严格的项目与会话隔离）。
 
 ---
 
@@ -109,12 +113,16 @@ opencode run "解释一下 main.py 这个文件的作用"
 
 | 参数名 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **是** | - | 发送给 OpenCode CLI 的任务 Prompt（通过 `opencode run [message..]` 传递）。 |
+| `prompt` | String | **是** | - | 发送给 OpenCode CLI 的任务 Prompt（通过 `opencode run --format json [message..]` 传递）。 |
 | `cli_path` | String | 否 | `opencode` | 指定 OpenCode CLI 可执行路径。 |
 | `model` | String | 否 | `null` | 指定覆盖的大模型名称（通过 `-m` 传递，如 `openai/gpt-4o`, `anthropic/claude-3-5-sonnet`）。 |
-| `timeout_seconds` | Integer | 否 | `300` | 单次执行超时时间（秒）。 |
-| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--auto`）。 |
-| `continue_last_session` | Boolean | 否 | `true` | 是否继续上一个会话（通过 `--continue` 传递）。默认为 `true`。 |
+| `effort` | String | 否 | `null` | 指定推理强度变体（通过 `--variant` 传递，如 `high`, `max`, `minimal`）。 |
+| `timeout_seconds` | Integer | 否 | `1800` | 单次执行硬超时上限（秒；省略时动态继承 `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()`）。 |
+| `idle_timeout_seconds` | Integer | 否 | `180` | 无流式事件活动触发终止的空闲超时时间（秒）。 |
+| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--auto`；除非明确要续接外部会话，否则不要传入 `-c`/`--continue`）。 |
+| `continue_last_session` | Boolean | 否 | `false` | 是否传递 `--continue` 续接全局最近会话。默认为 `false` 以确保严格会话隔离。 |
+| `conversation` | String | 否 | `null` | 显式指定要通过 `--session <id>` 续接的 OpenCode `sessionID`（省略时按 `(projectId, sessionId)` 自动缓存并续跑）。 |
+| `new_session` | Boolean | 否 | `false` | 设为 `true` 时强制清除当前缓存会话并在全新隔离会话中运行。 |
 
 ---
 

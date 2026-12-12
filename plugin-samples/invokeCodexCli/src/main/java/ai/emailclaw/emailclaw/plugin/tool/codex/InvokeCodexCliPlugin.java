@@ -102,19 +102,30 @@ public class InvokeCodexCliPlugin extends AbstractToolPlugin {
                         "General"),
                 new ConfigFieldDescriptor(
                         "default_timeout",
-                        "Default Timeout (Seconds)",
+                        "Default Hard Timeout (Seconds)",
                         ConfigFieldDescriptor.FieldType.INTEGER,
                         false,
-                        300,
-                        "Default execution timeout in seconds.",
+                        InvokeCodexCliTool.DEFAULT_TIMEOUT_SECONDS,
+                        "Default wall-clock hard execution timeout in seconds (aligned with"
+                                + " AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()).",
+                        "General"),
+                new ConfigFieldDescriptor(
+                        "default_idle_timeout",
+                        "Default Idle Timeout (Seconds)",
+                        ConfigFieldDescriptor.FieldType.INTEGER,
+                        false,
+                        InvokeCodexCliTool.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        "Inactivity timeout in seconds without any JSONL event before"
+                                + " terminating a stalled CLI process.",
                         "General"),
                 new ConfigFieldDescriptor(
                         "continue_last_session",
                         "Continue Last Session",
                         ConfigFieldDescriptor.FieldType.BOOLEAN,
                         false,
-                        true,
-                        "Whether to continue the last session by default (resume --last).",
+                        false,
+                        "Whether to continue the external last session by default (resume --last)."
+                                + " Disabled by default for strict session isolation.",
                         "General"));
     }
 }

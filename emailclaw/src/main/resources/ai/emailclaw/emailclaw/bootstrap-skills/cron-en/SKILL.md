@@ -2,7 +2,7 @@
 name: cron
 description: Use this skill only for scheduled or recurring tasks. Cron jobs are managed via the UI or by editing cron-jobs.json directly; CLI commands are not supported.
 metadata:
-  builtin_skill_version: "1.4"
+  builtin_skill_version: "1.5"
   emailclaw:
     emoji: "⏰"
 ---
@@ -82,7 +82,7 @@ Cron jobs are stored in `cron-jobs.json` with the following format:
       "runtime": {
         "maxConcurrency": 1,
         "timeoutSeconds": 120,
-        "shareSession": true
+        "shareSession": false
       }
     }
   ]
@@ -97,6 +97,7 @@ Cron jobs are stored in `cron-jobs.json` with the following format:
   current system timezone (the `timeZone` field in `global-config.json`).
   If specified, it must be an IANA time zone ID, e.g. `Asia/Shanghai`,
   `America/New_York`, `UTC`.
+- `runtime.shareSession`: **optional** (defaults to `false`). Each scheduled execution runs in an isolated fresh session without loading accumulated chat history (durable rules and user preferences are loaded from `MEMORY.md`). Set to `true` only when you explicitly want runs to reuse and accumulate conversation history in the target session.
 
 ### Editing Steps (Hot Reload Supported)
 

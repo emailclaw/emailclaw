@@ -469,6 +469,12 @@ public class ChatService {
                         ai.emailclaw.emailclaw.model.ProjectInfo.class,
                         toolRuntimeContext.activeProject);
             }
+            if (agent != null) {
+                rcBuilder.put(AgentInfo.class, agent);
+            }
+            if (config != null) {
+                rcBuilder.put(AgentConfiguration.class, config);
+            }
             RuntimeContext runtimeContext = rcBuilder.build();
 
             if (confirmResults != null && !confirmResults.isEmpty()) {

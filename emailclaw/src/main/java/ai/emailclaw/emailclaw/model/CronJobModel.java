@@ -213,16 +213,20 @@ public final class CronJobModel {
      * @param maxConcurrency      Maximum concurrency
      * @param timeoutSeconds      Timeout in seconds
      * @param misfireGraceSeconds Grace period after misfire (seconds)
-     * @param shareSession        Whether to share session context with target user
+     * @param shareSession        Whether to share session context across executions (defaults to
+     *                            {@code false} so each run uses an isolated fresh session without
+     *                            accumulating prior chat history; durable rules and preferences
+     *                            are persisted in {@code MEMORY.md}; set to {@code true} only when
+     *                            reusing the target task session history is explicitly desired)
      */
     public record JobRuntimeSpec(
             Integer maxConcurrency,
             Integer timeoutSeconds,
             Integer misfireGraceSeconds,
-            boolean shareSession) {
+            Boolean shareSession) {
 
         public static JobRuntimeSpec defaults() {
-            return new JobRuntimeSpec(1, 120, 60, true);
+            return new JobRuntimeSpec(1, 120, 60, false);
         }
 
         // Wrapper types (not primitives): JSON written by agents or older versions may omit
@@ -232,6 +236,7 @@ public final class CronJobModel {
             if (maxConcurrency == null || maxConcurrency < 1) maxConcurrency = 1;
             if (timeoutSeconds == null || timeoutSeconds < 1) timeoutSeconds = 120;
             if (misfireGraceSeconds == null || misfireGraceSeconds < 0) misfireGraceSeconds = 60;
+            if (shareSession == null) shareSession = false;
         }
     }
 

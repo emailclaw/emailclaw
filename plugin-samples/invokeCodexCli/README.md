@@ -94,16 +94,18 @@ If you wish to customize the executable path or default timeout, you can edit Em
   "enabled": true,
   "pluginConfig": {
     "cli_path": "codex",
-    "default_timeout": 300,
-    "continue_last_session": true
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
+    "continue_last_session": false
   }
 }
 ```
 
 ### 4.3 Field Descriptions
 - `cli_path`: The command name or absolute path of the Codex CLI binary (default `"codex"`).
-- `default_timeout`: Execution timeout in seconds (default `300`).
-- `continue_last_session`: Whether to continue the last session by default (default `true`).
+- `default_timeout`: Default hard wall-clock timeout in seconds (default `1800`, dynamically inherited from `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when running inside an Emailclaw session).
+- `default_idle_timeout`: Default inactivity heartbeat timeout in seconds with zero JSONL events before terminating a stalled process (default `180`).
+- `continue_last_session`: Whether to continue the external last session by default (default `false` for strict session isolation).
 
 ---
 
@@ -116,15 +118,18 @@ If you wish to customize the executable path or default timeout, you can edit Em
 | `model` | String | No | `null` | Optional model for the current Codex CLI session passed via `-m/--model` (e.g. `gpt-5`, `o3-mini`). Omit or leave empty to use the Codex default model. |
 | `effort` | String | No | `null` | Optional reasoning effort for the current Codex CLI session passed via `-c model_reasoning_effort="<effort>"` (`none`, `minimal`, `low`, `medium`, `high`, or `xhigh`). Omit or leave empty to use the Codex default effort. |
 | `sandbox` | String | No | `null` | Optional sandbox mode policy passed via `-s` (e.g. `read-only`, `workspace-write`, `danger-full-access`). Only applied when starting a new session. |
-| `timeout_seconds` | Integer | No | `300` | Optional timeout limit in seconds. |
-| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--dangerously-bypass-approvals-and-sandbox`, `--ephemeral`). Do not include `resume` or `--last` when starting a new session. |
-| `continue_last_session` | Boolean | No | `true` | Whether to continue the most recent Codex session (`codex exec resume --last`) when `conversation` is omitted. Set to `false` (and omit `conversation`) when starting a new session. |
-| `conversation` | String | No | `null` | Optional previous Codex session/thread ID (UUID or thread name) to resume via `codex exec resume [OPTIONS] <SESSION_ID> [PROMPT]`. Takes precedence over `--last`. Omit when starting a new session. |
+| `timeout_seconds` | Integer | No | `1800` (or Agent config) | Optional hard wall-clock timeout limit in seconds. Inherits `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when omitted. |
+| `idle_timeout_seconds` | Integer | No | `180` | Optional inactivity timeout in seconds without any JSONL event before terminating a stalled Codex process. |
+| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--dangerously-bypass-approvals-and-sandbox`, `--ephemeral`). Do not include `resume` or `--last` unless explicitly requested by the user. |
+| `continue_last_session` | Boolean | No | `false` | Whether to pass `resume --last` to continue the globally most recent external Codex session. Defaults to `false` for strict project/session isolation; set `true` ONLY when explicitly requested. |
+| `conversation` | String | No | `null` | Optional previous Codex `thread_id` (UUID or thread name) from the current Emailclaw session to resume via `codex exec resume [OPTIONS] <SESSION_ID> [PROMPT]`. Takes precedence over `--last`. |
+| `new_session` | Boolean | No | `false` | Set `true` to force a brand-new isolated Codex thread even if the current Emailclaw session already has a cached `thread_id`. |
 
-### Session Selection Rules
-1. **New session requested**: Do not pass `resume`, `--last`, or a session ID (`continue_last_session=false`, omit `conversation`).
-2. **Continue with historical Codex session/thread ID**: If conversation history contains a `thread_id` / session ID returned by Codex, pass it via `conversation` (`codex exec resume <SESSION_ID>`).
-3. **Continue without historical session ID**: If no historical Codex session ID exists, use `continue_last_session=true` (`codex exec resume --last`).
+### Session Isolation & Dual-Layer Timeout Rules
+1. **Strict isolation on first call**: On the first call in a new Emailclaw project or session without a cached/historical Codex `thread_id`, neither `resume`, `--last`, nor a session ID is passed, preventing cross-project context pollution and cold-cache token penalties.
+2. **Same-session continuation**: As soon as Codex emits its `thread.started` JSONL event containing `thread_id`, the ID is cached per `projectId::sessionId` so subsequent turns (and retries after timeout) automatically pass `codex exec resume <SESSION_ID>`.
+3. **Explicit `--last` / `new_session`**: Pass `continue_last_session=true` only when explicitly resuming an external Codex session via `--last`; pass `new_session=true` to reset and start a fresh thread.
+4. **Dual-layer timeout & graceful shutdown**: Every JSONL line resets the `idle_timeout_seconds` watchdog while `timeout_seconds` bounds total wall-clock duration. On timeout, `process.destroy()` (`SIGTERM`) is sent first for a 5-second grace period before escalating to `destroyForcibly()` (`SIGKILL`), and any captured `thread_id` (surfaced as `conversation_id`) + `last_stage_summary` are returned for seamless resumption.
 
 ---
 

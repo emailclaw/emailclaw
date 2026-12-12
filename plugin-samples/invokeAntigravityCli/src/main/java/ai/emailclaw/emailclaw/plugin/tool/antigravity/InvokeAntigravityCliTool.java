@@ -10,8 +10,13 @@
  */
 package ai.emailclaw.emailclaw.plugin.tool.antigravity;
 
+import ai.emailclaw.emailclaw.model.AgentConfiguration;
+import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.plugin.PluginContext;
+import ai.emailclaw.emailclaw.service.ToolRuntimeContext;
+import ai.emailclaw.emailclaw.util.FileNameUtils;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
@@ -24,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -31,15 +37,19 @@ import java.util.logging.Logger;
  * Execution tool for Google Antigravity CLI.
  *
  * <p>Exposes the {@code invokeAntigravityCli} tool to AgentScope Java agents, allowing autonomous
- * agents to invoke the Antigravity CLI in non-interactive headless print mode ({@code -p}/{@code --print})
- * and receive structured JSON output wrapped in a {@link ToolResultBlock}.
+ * agents to invoke the Antigravity CLI in non-interactive headless print mode ({@code -p}/{@code
+ * --print} {@code --output-format stream-json}) with strict per-session/per-project isolation,
+ * live {@code conversation_id} discovery caching, and dual-layer timeouts (inactivity heartbeat
+ * watchdog + wall-clock hard limit aligned with {@link
+ * AgentConfiguration#effectiveTaskExecutionTimeoutSeconds()}).
  */
 public class InvokeAntigravityCliTool {
 
     private static final Logger LOGGER = Logger.getLogger(InvokeAntigravityCliTool.class.getName());
 
     public static final String DEFAULT_CLI_PATH = "agy";
-    public static final int DEFAULT_TIMEOUT_SECONDS = 300;
+    public static final int DEFAULT_TIMEOUT_SECONDS = 1800;
+    public static final int DEFAULT_IDLE_TIMEOUT_SECONDS = 180;
     public static final Set<String> ALLOWED_EFFORTS =
             Set.of("low", "medium", "high", "xhigh", "max");
 
@@ -47,10 +57,13 @@ public class InvokeAntigravityCliTool {
     private final AntigravityProcessRunner processRunner;
     private final String defaultCliPath;
     private final int defaultTimeoutSeconds;
+    private final int defaultIdleTimeoutSeconds;
     private final boolean defaultDangerouslySkipPermissions;
+    private final AntigravitySessionCache sessionCache;
 
     /**
-     * Constructs the tool with the framework plugin context, default process runner, and standard settings.
+     * Constructs the tool with the framework plugin context, default process runner, and standard
+     * settings.
      *
      * @param context Framework plugin context
      */
@@ -60,7 +73,9 @@ public class InvokeAntigravityCliTool {
                 new DefaultAntigravityProcessRunner(),
                 DEFAULT_CLI_PATH,
                 DEFAULT_TIMEOUT_SECONDS,
-                true);
+                DEFAULT_IDLE_TIMEOUT_SECONDS,
+                true,
+                new AntigravitySessionCache());
     }
 
     /**
@@ -75,16 +90,18 @@ public class InvokeAntigravityCliTool {
                 new DefaultAntigravityProcessRunner(pathResolver),
                 DEFAULT_CLI_PATH,
                 DEFAULT_TIMEOUT_SECONDS,
-                true);
+                DEFAULT_IDLE_TIMEOUT_SECONDS,
+                true,
+                new AntigravitySessionCache());
     }
 
     /**
-     * Full dependency-injected constructor adhering to the Pure DI pattern.
+     * Backward-compatible dependency-injected constructor adhering to the Pure DI pattern.
      *
      * @param context Framework plugin context
      * @param processRunner Strategy runner for executing the CLI process
      * @param defaultCliPath Default executable binary path (defaults to 'agy')
-     * @param defaultTimeoutSeconds Default timeout in seconds (defaults to 300)
+     * @param defaultTimeoutSeconds Default hard wall-clock timeout in seconds (defaults to 1800)
      * @param defaultDangerouslySkipPermissions Whether to skip permission confirmation by default
      */
     public InvokeAntigravityCliTool(
@@ -93,6 +110,37 @@ public class InvokeAntigravityCliTool {
             String defaultCliPath,
             int defaultTimeoutSeconds,
             boolean defaultDangerouslySkipPermissions) {
+        this(
+                context,
+                processRunner,
+                defaultCliPath,
+                defaultTimeoutSeconds,
+                DEFAULT_IDLE_TIMEOUT_SECONDS,
+                defaultDangerouslySkipPermissions,
+                new AntigravitySessionCache());
+    }
+
+    /**
+     * Full dependency-injected constructor adhering to the Pure DI pattern.
+     *
+     * @param context Framework plugin context
+     * @param processRunner Strategy runner for executing the CLI process
+     * @param defaultCliPath Default executable binary path (defaults to 'agy')
+     * @param defaultTimeoutSeconds Default hard wall-clock timeout in seconds (defaults to 1800)
+     * @param defaultIdleTimeoutSeconds Default inactivity heartbeat timeout in seconds (defaults
+     *     to 180)
+     * @param defaultDangerouslySkipPermissions Whether to skip permission confirmation by default
+     * @param sessionCache Pure DI session cache mapping {@code projectId::sessionId} to {@code
+     *     agy} {@code conversation_id}
+     */
+    public InvokeAntigravityCliTool(
+            PluginContext context,
+            AntigravityProcessRunner processRunner,
+            String defaultCliPath,
+            int defaultTimeoutSeconds,
+            int defaultIdleTimeoutSeconds,
+            boolean defaultDangerouslySkipPermissions,
+            AntigravitySessionCache sessionCache) {
         this.context = context;
         this.processRunner =
                 processRunner != null ? processRunner : new DefaultAntigravityProcessRunner();
@@ -102,7 +150,12 @@ public class InvokeAntigravityCliTool {
                         : DEFAULT_CLI_PATH;
         this.defaultTimeoutSeconds =
                 defaultTimeoutSeconds > 0 ? defaultTimeoutSeconds : DEFAULT_TIMEOUT_SECONDS;
+        this.defaultIdleTimeoutSeconds =
+                defaultIdleTimeoutSeconds > 0
+                        ? defaultIdleTimeoutSeconds
+                        : DEFAULT_IDLE_TIMEOUT_SECONDS;
         this.defaultDangerouslySkipPermissions = defaultDangerouslySkipPermissions;
+        this.sessionCache = sessionCache != null ? sessionCache : new AntigravitySessionCache();
         LOGGER.fine("InvokeAntigravityCliTool initialized");
     }
 
@@ -116,22 +169,28 @@ public class InvokeAntigravityCliTool {
     }
 
     /**
-     * Executes the Google Antigravity CLI in headless print mode and returns a structured {@link ToolResultBlock}.
+     * Executes the Google Antigravity CLI in headless stream-json print mode with session
+     * isolation and dual-layer timeouts.
      *
+     * @param runtimeContext Per-call AgentScope runtime context (injected automatically, not an LLM
+     *     parameter)
      * @param prompt The task description or prompt to send to Antigravity CLI
+     * @param cliPath Optional path to the agy executable
      * @param workingDirectory Optional working directory where the CLI should execute
      * @param model Optional model for the current CLI session ({@code --model})
      * @param effort Optional reasoning effort for the current CLI session ({@code --effort}:
      *     low|medium|high|xhigh|max)
-     * @param timeoutSeconds Optional execution timeout in seconds (defaults to 300)
+     * @param timeoutSeconds Optional hard wall-clock timeout in seconds (inherits {@link
+     *     AgentConfiguration#effectiveTaskExecutionTimeoutSeconds()} when omitted)
+     * @param idleTimeoutSeconds Optional inactivity heartbeat timeout in seconds (defaults to 180)
      * @param dangerouslySkipPermissions Whether to automatically pass --dangerously-skip-permissions
      * @param extraArgs Optional additional command-line arguments to pass to the agy binary
-     * @param continueLastSession Whether to continue the last session (-c / --continue). Defaults
-     *     to true when {@code conversation} is omitted. Set to false (and omit {@code
-     *     conversation}) to start a new session.
+     * @param continueLastSession Explicitly continue the external most recent conversation ({@code
+     *     -c}); defaults to {@code false} for strict session isolation
      * @param conversation Optional previous agy session/conversation ID to pass via {@code
-     *     --conversation} (Resume a previous conversation by ID). Takes precedence over {@code
-     *     -c}/{@code --continue}.
+     *     --conversation}
+     * @param newSession Set {@code true} to force a brand-new isolated agy session even if the
+     *     current Emailclaw session already has a cached {@code conversation_id}
      * @return Structured {@link ToolResultBlock} containing output text, execution state, and
      *     metadata
      */
@@ -139,20 +198,22 @@ public class InvokeAntigravityCliTool {
             name = "invokeAntigravityCli",
             description =
                     "Invoke Google Antigravity CLI (agy) in headless print mode (-p/--print"
-                            + " --output-format json) to execute tasks, run tests, analyze code,"
-                            + " or generate artifacts, returning structured JSON results (including"
-                            + " conversation_id). Supports optional --model (Model for the current"
-                            + " CLI session) and --effort (Reasoning effort: low|medium|high|xhigh|"
-                            + "max). Session selection rules: (1) If the user asks to start a new"
-                            + " session when calling agy, do NOT pass -c, --continue, or"
-                            + " --conversation (set continue_last_session=false and omit"
-                            + " conversation). (2) If the user does NOT ask for a new session,"
-                            + " first check the conversation history for any session/conversation"
-                            + " ID returned by agy; if found, pass it via the conversation"
-                            + " parameter (--conversation: Resume a previous conversation by ID)."
-                            + " (3) If no historical agy session ID exists, use"
-                            + " continue_last_session=true (adds -c, equivalent to --continue).")
+                        + " --output-format stream-json) to execute tasks, run tests, analyze code,"
+                        + " or generate artifacts, returning structured JSON results (including"
+                        + " conversation_id for resumption). Supports optional --model and --effort"
+                        + " (low|medium|high|xhigh|max), dual-layer timeouts (idle_timeout_seconds"
+                        + " inactivity watchdog + timeout_seconds hard wall-clock limit), and"
+                        + " strict per-session isolation. Session selection rules: (1) On the first"
+                        + " call in a new Emailclaw project or session without a historical agy"
+                        + " conversation_id, start a brand-new isolated session (do NOT pass"
+                        + " -c/--continue). (2) Within the same Emailclaw session, if an agy"
+                        + " conversation_id exists in history (or was cached from a prior turn or"
+                        + " timed-out run), resume it via conversation (--conversation <ID>). (3)"
+                        + " Pass continue_last_session=true (-c) ONLY when the user explicitly asks"
+                        + " to continue an external CLI session with -c. (4) Set new_session=true"
+                        + " to force a fresh session.")
     public ToolResultBlock invokeAntigravityCli(
+            RuntimeContext runtimeContext,
             @ToolParam(
                             name = "prompt",
                             description =
@@ -192,10 +253,19 @@ public class InvokeAntigravityCliTool {
             @ToolParam(
                             name = "timeout_seconds",
                             description =
-                                    "Optional execution timeout in seconds (default is 300"
-                                            + " seconds).",
+                                    "Optional hard wall-clock execution timeout in seconds. When"
+                                            + " omitted, inherits the active agent's"
+                                            + " taskExecutionTimeoutSeconds (default 1800s).",
                             required = false)
                     Integer timeoutSeconds,
+            @ToolParam(
+                            name = "idle_timeout_seconds",
+                            description =
+                                    "Optional inactivity timeout in seconds with zero stream-json"
+                                            + " activity events before terminating a stalled"
+                                            + " process (default 180s).",
+                            required = false)
+                    Integer idleTimeoutSeconds,
             @ToolParam(
                             name = "dangerously_skip_permissions",
                             description =
@@ -207,32 +277,37 @@ public class InvokeAntigravityCliTool {
                             name = "extra_args",
                             description =
                                     "Optional additional command-line arguments to pass to the agy"
-                                            + " binary. Do not include -c, --continue, or"
-                                            + " --conversation when starting a new session.",
+                                            + " binary. Do not include -c or --continue unless"
+                                            + " explicitly requested by the user.",
                             required = false)
                     String extraArgs,
             @ToolParam(
                             name = "continue_last_session",
                             description =
-                                    "Whether to continue the most recent agy conversation (-c /"
-                                            + " --continue). Defaults to true when 'conversation'"
-                                            + " is omitted. Set to false (and omit 'conversation')"
-                                            + " when the user requests a new session so neither"
-                                            + " -c, --continue, nor --conversation is passed."
-                                            + " Ignored when 'conversation' is provided.",
+                                    "Whether to pass -c/--continue to resume the globally most"
+                                            + " recent external agy conversation. Defaults to false"
+                                            + " for strict project/session isolation. Set true"
+                                            + " ONLY when the user explicitly requests -c.",
                             required = false)
                     Boolean continueLastSession,
             @ToolParam(
                             name = "conversation",
                             description =
-                                    "Optional previous agy session/conversation ID to pass via"
-                                            + " --conversation (Resume a previous conversation by"
-                                            + " ID). When the user does not request a new session"
-                                            + " and a session/conversation ID from agy exists in"
-                                            + " history, pass that ID here (takes precedence over"
-                                            + " -c/--continue). Omit when starting a new session.",
+                                    "Optional previous agy conversation_id from the current"
+                                            + " Emailclaw session to resume via --conversation."
+                                            + " Takes precedence over -c/--continue. Omit to start"
+                                            + " a fresh isolated session (or auto-resume cached"
+                                            + " session ID).",
                             required = false)
-                    String conversation) {
+                    String conversation,
+            @ToolParam(
+                            name = "new_session",
+                            description =
+                                    "Set true to explicitly force a brand-new isolated agy session"
+                                            + " even if this Emailclaw session already has a"
+                                            + " cached conversation_id (default false).",
+                            required = false)
+                    Boolean newSession) {
         String normalizedModel = (model != null && !model.isBlank()) ? model.trim() : null;
         String normalizedEffort =
                 (effort != null && !effort.isBlank())
@@ -240,20 +315,53 @@ public class InvokeAntigravityCliTool {
                         : null;
         String normalizedConversation =
                 (conversation != null && !conversation.isBlank()) ? conversation.trim() : null;
-        boolean effectiveContinue =
-                normalizedConversation == null
-                        && (continueLastSession == null || continueLastSession);
+        boolean forceNewSession = Boolean.TRUE.equals(newSession);
+        String sessionScopeKey = resolveSessionScopeKey(runtimeContext);
+
+        String effectiveConversation = null;
+        boolean effectiveContinue = false;
+        String sessionModeLabel;
+        if (forceNewSession) {
+            if (sessionScopeKey != null) {
+                sessionCache.remove(sessionScopeKey);
+            }
+            sessionModeLabel = "forced_new_session";
+        } else if (normalizedConversation != null) {
+            effectiveConversation = normalizedConversation;
+            sessionModeLabel = "explicit_conversation";
+        } else if (Boolean.TRUE.equals(continueLastSession)) {
+            effectiveContinue = true;
+            sessionModeLabel = "explicit_continue_last";
+        } else {
+            String cachedConversationId =
+                    sessionScopeKey != null ? sessionCache.get(sessionScopeKey) : null;
+            if (cachedConversationId != null) {
+                effectiveConversation = cachedConversationId;
+                sessionModeLabel = "cached_session_resume";
+                LOGGER.log(
+                        Level.INFO,
+                        "Resuming cached Antigravity CLI conversation_id={0} for Emailclaw"
+                                + " session scope={1}",
+                        new Object[] {cachedConversationId, sessionScopeKey});
+            } else {
+                sessionModeLabel = "isolated_new_session";
+            }
+        }
+
         LOGGER.log(
                 Level.INFO,
                 "InvokeAntigravityCli tool call initiated: promptLength={0}, workingDir={1},"
-                        + " model={2}, effort={3}, continueLastSession={4}, conversation={5}",
+                        + " model={2}, effort={3}, sessionMode={4}, continueLastSession={5},"
+                        + " conversation={6}, scopeKey={7}",
                 new Object[] {
                     prompt != null ? prompt.length() : 0,
                     workingDirectory,
                     normalizedModel,
                     normalizedEffort,
+                    sessionModeLabel,
                     effectiveContinue,
-                    normalizedConversation
+                    effectiveConversation,
+                    sessionScopeKey
                 });
 
         if (prompt == null || prompt.isBlank()) {
@@ -286,11 +394,14 @@ public class InvokeAntigravityCliTool {
                     .build();
         }
 
-        Path targetWorkingDir = resolveWorkingDirectory(workingDirectory);
-        int effectiveTimeout =
-                (timeoutSeconds != null && timeoutSeconds > 0)
-                        ? timeoutSeconds
-                        : defaultTimeoutSeconds;
+        Path targetWorkingDir = resolveWorkingDirectory(workingDirectory, runtimeContext);
+        int effectiveHardTimeout =
+                resolveEffectiveHardTimeoutSeconds(runtimeContext, timeoutSeconds);
+        int requestedIdleTimeout =
+                (idleTimeoutSeconds != null && idleTimeoutSeconds > 0)
+                        ? idleTimeoutSeconds
+                        : defaultIdleTimeoutSeconds;
+        int effectiveIdleTimeout = Math.min(requestedIdleTimeout, effectiveHardTimeout);
         boolean skipPermissions =
                 (dangerouslySkipPermissions != null)
                         ? dangerouslySkipPermissions
@@ -298,57 +409,109 @@ public class InvokeAntigravityCliTool {
 
         LOGGER.log(
                 Level.INFO,
-                "Launching Antigravity CLI tool execution: workingDir={0}, timeout={1}s,"
-                        + " model={2}, effort={3}, skipPermissions={4}, continueLastSession={5},"
-                        + " conversation={6}",
+                "Launching Antigravity CLI tool execution: workingDir={0}, hardTimeout={1}s,"
+                        + " idleTimeout={2}s, model={3}, effort={4}, skipPermissions={5},"
+                        + " continueLastSession={6}, conversation={7}",
                 new Object[] {
                     targetWorkingDir,
-                    effectiveTimeout,
+                    effectiveHardTimeout,
+                    effectiveIdleTimeout,
                     normalizedModel,
                     normalizedEffort,
                     skipPermissions,
                     effectiveContinue,
-                    normalizedConversation
+                    effectiveConversation
                 });
 
         String actualCliPath = (cliPath != null && !cliPath.isBlank()) ? cliPath : defaultCliPath;
+        Consumer<String> onConversationIdDiscovered =
+                discoveredId -> {
+                    if (sessionScopeKey != null
+                            && discoveredId != null
+                            && !discoveredId.isBlank()) {
+                        sessionCache.put(sessionScopeKey, discoveredId.trim());
+                    }
+                };
 
-        AntigravityExecutionResult result =
-                processRunner.execute(
+        AntigravityExecutionRequest request =
+                new AntigravityExecutionRequest(
                         actualCliPath,
                         prompt,
                         targetWorkingDir,
                         normalizedModel,
                         normalizedEffort,
-                        effectiveTimeout,
+                        effectiveHardTimeout,
+                        effectiveIdleTimeout,
                         skipPermissions,
                         extraArgs,
                         effectiveContinue,
-                        normalizedConversation);
+                        effectiveConversation,
+                        onConversationIdDiscovered);
+
+        AntigravityExecutionResult result = processRunner.execute(request);
+
+        String capturedConversationId =
+                resolveCapturedConversationId(result, effectiveConversation);
+        if (sessionScopeKey != null && capturedConversationId != null) {
+            sessionCache.put(sessionScopeKey, capturedConversationId);
+        }
 
         LOGGER.log(
                 Level.INFO,
                 "Antigravity CLI tool execution completed: success={0}, exitCode={1},"
-                        + " timedOut={2}",
-                new Object[] {result.success(), result.exitCode(), result.timedOut()});
+                        + " timedOut={2}, timeoutReason={3}, conversationId={4}",
+                new Object[] {
+                    result.success(),
+                    result.exitCode(),
+                    result.timedOut(),
+                    result.timeoutReason(),
+                    capturedConversationId
+                });
 
         if (result.timedOut()) {
+            AntigravityTimeoutReason timeoutReason =
+                    result.timeoutReason() != null
+                            ? result.timeoutReason()
+                            : AntigravityTimeoutReason.HARD_TIMEOUT;
             String timeoutMessage =
-                    "Antigravity CLI execution timed out after " + effectiveTimeout + " seconds.";
+                    result.error() != null && !result.error().isBlank()
+                            ? result.error()
+                            : "Antigravity CLI execution timed out after "
+                                    + effectiveHardTimeout
+                                    + " seconds.";
+            String partialResponseTail =
+                    result.streamSummary() != null
+                            ? result.streamSummary().accumulatedText()
+                            : null;
+            String timeoutJson =
+                    AntigravityJsonUtils.createTimeoutJson(
+                            timeoutReason,
+                            timeoutMessage,
+                            effectiveHardTimeout,
+                            effectiveIdleTimeout,
+                            capturedConversationId,
+                            result.lastStageSummary(),
+                            partialResponseTail);
+
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("exitCode", -1);
+            metadata.put("timedOut", true);
+            metadata.put("timeoutReason", timeoutReason.name());
+            metadata.put("resumable", capturedConversationId != null);
+            metadata.put("hardTimeoutSeconds", effectiveHardTimeout);
+            metadata.put("idleTimeoutSeconds", effectiveIdleTimeout);
+            metadata.put("workingDirectory", targetWorkingDir.toString());
+            if (capturedConversationId != null) {
+                metadata.put("conversationId", capturedConversationId);
+            }
+            if (result.lastStageSummary() != null && !result.lastStageSummary().isBlank()) {
+                metadata.put("lastStageSummary", result.lastStageSummary());
+            }
+
             return ToolResultBlock.builder()
-                    .output(
-                            TextBlock.builder()
-                                    .text(AntigravityJsonUtils.createErrorJson(timeoutMessage, -1))
-                                    .build())
+                    .output(TextBlock.builder().text(timeoutJson).build())
                     .state(ToolResultState.ERROR)
-                    .metadata(
-                            Map.of(
-                                    "exitCode",
-                                    -1,
-                                    "timedOut",
-                                    true,
-                                    "workingDirectory",
-                                    targetWorkingDir.toString()))
+                    .metadata(Map.copyOf(metadata))
                     .build();
         }
 
@@ -358,80 +521,280 @@ public class InvokeAntigravityCliTool {
                             ? result.error()
                             : "Antigravity CLI execution failed with exit code "
                                     + result.exitCode();
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("exitCode", result.exitCode());
+            metadata.put("timedOut", false);
+            metadata.put("workingDirectory", targetWorkingDir.toString());
+            if (capturedConversationId != null) {
+                metadata.put("conversationId", capturedConversationId);
+            }
+            if (result.lastStageSummary() != null && !result.lastStageSummary().isBlank()) {
+                metadata.put("lastStageSummary", result.lastStageSummary());
+            }
+
             return ToolResultBlock.builder()
                     .output(
                             TextBlock.builder()
                                     .text(
                                             AntigravityJsonUtils.createErrorJson(
-                                                    error, result.exitCode()))
+                                                    error,
+                                                    result.exitCode(),
+                                                    capturedConversationId,
+                                                    result.lastStageSummary()))
                                     .build())
                     .state(ToolResultState.ERROR)
-                    .metadata(
-                            Map.of(
-                                    "exitCode", result.exitCode(),
-                                    "timedOut", false,
-                                    "workingDirectory", targetWorkingDir.toString()))
+                    .metadata(Map.copyOf(metadata))
                     .build();
         }
 
-        String cleanJson = AntigravityJsonUtils.extractCleanJson(result.stdout());
-        String returnedConversationId = AntigravityJsonUtils.extractConversationId(cleanJson);
-        if (returnedConversationId != null) {
+        String structuredPayload = resolveSuccessPayload(result);
+        if (capturedConversationId != null) {
             LOGGER.log(
                     Level.INFO,
                     "Antigravity CLI returned conversation ID: {0}",
-                    returnedConversationId);
+                    capturedConversationId);
         }
 
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("exitCode", result.exitCode());
         metadata.put("timedOut", false);
+        metadata.put("timeoutReason", AntigravityTimeoutReason.NONE.name());
+        metadata.put("hardTimeoutSeconds", effectiveHardTimeout);
+        metadata.put("idleTimeoutSeconds", effectiveIdleTimeout);
         metadata.put("workingDirectory", targetWorkingDir.toString());
-        if (returnedConversationId != null) {
-            metadata.put("conversationId", returnedConversationId);
-        } else if (normalizedConversation != null) {
-            metadata.put("conversationId", normalizedConversation);
+        if (capturedConversationId != null) {
+            metadata.put("conversationId", capturedConversationId);
+        }
+        if (result.lastStageSummary() != null && !result.lastStageSummary().isBlank()) {
+            metadata.put("lastStageSummary", result.lastStageSummary());
         }
 
         return ToolResultBlock.builder()
-                .output(TextBlock.builder().text(cleanJson).build())
+                .output(TextBlock.builder().text(structuredPayload).build())
                 .state(ToolResultState.SUCCESS)
                 .metadata(Map.copyOf(metadata))
                 .build();
     }
 
     /**
-     * Resolves the target working directory for execution.
-     *
-     * @param pathInput User-specified working directory path or null
-     * @return Resolved absolute Path
+     * Backward-compatible Java convenience overload without {@link RuntimeContext}, {@code
+     * idleTimeoutSeconds}, or {@code newSession}.
      */
-    private Path resolveWorkingDirectory(String pathInput) {
-        if (pathInput != null && !pathInput.isBlank()) {
-            Path custom = Paths.get(pathInput.trim());
-            if (custom.isAbsolute()) {
-                return custom.normalize();
-            }
-            Path base = getProjectOrWorkspaceBase();
-            return base.resolve(custom).normalize();
+    public ToolResultBlock invokeAntigravityCli(
+            String prompt,
+            String cliPath,
+            String workingDirectory,
+            String model,
+            String effort,
+            Integer timeoutSeconds,
+            Boolean dangerouslySkipPermissions,
+            String extraArgs,
+            Boolean continueLastSession,
+            String conversation) {
+        return invokeAntigravityCli(
+                null,
+                prompt,
+                cliPath,
+                workingDirectory,
+                model,
+                effort,
+                timeoutSeconds,
+                null,
+                dangerouslySkipPermissions,
+                extraArgs,
+                continueLastSession,
+                conversation,
+                null);
+    }
+
+    private String resolveSuccessPayload(AntigravityExecutionResult result) {
+        if (result.streamSummary() != null
+                && result.streamSummary().finalResultJson() != null
+                && !result.streamSummary().finalResultJson().isBlank()) {
+            return result.streamSummary().finalResultJson();
         }
-        return getProjectOrWorkspaceBase();
+        return AntigravityJsonUtils.extractCleanJson(result.stdout());
+    }
+
+    private String resolveCapturedConversationId(
+            AntigravityExecutionResult result, String fallbackConversation) {
+        if (result.conversationId() != null && !result.conversationId().isBlank()) {
+            return result.conversationId().trim();
+        }
+        String fromStdout = AntigravityJsonUtils.extractConversationId(result.stdout());
+        if (fromStdout != null && !fromStdout.isBlank()) {
+            return fromStdout.trim();
+        }
+        if (fallbackConversation != null && !fallbackConversation.isBlank()) {
+            return fallbackConversation.trim();
+        }
+        return null;
     }
 
     /**
-     * Retrieves the base directory from the current project or falls back to working directory.
+     * Builds the project- and session-scoped key ({@code projectId::sessionId}) used to isolate
+     * cached {@code agy} {@code conversation_id} values across Emailclaw projects and sessions.
      */
-    private Path getProjectOrWorkspaceBase() {
+    private String resolveSessionScopeKey(RuntimeContext runtimeContext) {
+        String sessionId = null;
+        if (runtimeContext != null
+                && runtimeContext.getSessionId() != null
+                && !runtimeContext.getSessionId().isBlank()) {
+            sessionId = runtimeContext.getSessionId().trim();
+        } else if (context != null
+                && context.chatService() != null
+                && context.chatService().toolRuntimeContext() != null) {
+            String activeSessionId =
+                    context.chatService().toolRuntimeContext().getActiveSessionId();
+            if (activeSessionId != null && !activeSessionId.isBlank()) {
+                sessionId = activeSessionId.trim();
+            }
+        }
+        if (sessionId == null) {
+            return null;
+        }
+        String projectId = resolveActiveProjectId(runtimeContext);
+        return projectId + "::" + sessionId;
+    }
+
+    private String resolveActiveProjectId(RuntimeContext runtimeContext) {
+        if (runtimeContext != null) {
+            ProjectInfo fromRuntime = runtimeContext.get(ProjectInfo.class);
+            if (fromRuntime != null) {
+                return fromRuntime.getId();
+            }
+            String idAttr = runtimeContext.get("projectId", String.class);
+            if (idAttr != null && !idAttr.isBlank()) {
+                return idAttr.trim();
+            }
+        }
+        if (context != null
+                && context.chatService() != null
+                && context.chatService().toolRuntimeContext() != null) {
+            ToolRuntimeContext toolRuntimeContext = context.chatService().toolRuntimeContext();
+            return toolRuntimeContext.currentProject().getId();
+        }
         if (context != null && context.projectService() != null) {
-            ProjectInfo project = context.projectService().currentDefault();
-            if (project.getBaseDirectory() != null && !project.getBaseDirectory().isBlank()) {
-                Path projectDir =
-                        Paths.get(project.getBaseDirectory()).toAbsolutePath().normalize();
-                if (Files.exists(projectDir) && Files.isDirectory(projectDir)) {
-                    return projectDir;
+            return context.projectService().currentDefault().getId();
+        }
+        return "default";
+    }
+
+    /**
+     * Resolves the effective wall-clock hard timeout by checking explicit tool parameter override
+     * first, then {@link AgentConfiguration#effectiveTaskExecutionTimeoutSeconds()}, and finally
+     * the plugin default ({@value #DEFAULT_TIMEOUT_SECONDS} seconds).
+     */
+    private int resolveEffectiveHardTimeoutSeconds(
+            RuntimeContext runtimeContext, Integer explicitTimeoutSeconds) {
+        if (explicitTimeoutSeconds != null && explicitTimeoutSeconds > 0) {
+            return explicitTimeoutSeconds;
+        }
+        AgentConfiguration agentConfig =
+                runtimeContext != null ? runtimeContext.get(AgentConfiguration.class) : null;
+        if (agentConfig == null && context != null && context.configManager() != null) {
+            String agentId = resolveActiveAgentId(runtimeContext);
+            if (agentId != null) {
+                agentConfig = context.configManager().getAgentConfiguration(agentId);
+            }
+        }
+        if (agentConfig != null) {
+            return agentConfig.effectiveTaskExecutionTimeoutSeconds();
+        }
+        return defaultTimeoutSeconds;
+    }
+
+    private String resolveActiveAgentId(RuntimeContext runtimeContext) {
+        if (runtimeContext != null) {
+            AgentInfo fromRuntime = runtimeContext.get(AgentInfo.class);
+            if (fromRuntime != null
+                    && fromRuntime.getId() != null
+                    && !fromRuntime.getId().isBlank()) {
+                return fromRuntime.getId().trim();
+            }
+        }
+        if (context != null
+                && context.chatService() != null
+                && context.chatService().toolRuntimeContext() != null) {
+            AgentInfo currentAgent = context.chatService().toolRuntimeContext().currentAgent;
+            if (currentAgent != null
+                    && currentAgent.getId() != null
+                    && !currentAgent.getId().isBlank()) {
+                return currentAgent.getId().trim();
+            }
+        }
+        if (context != null && context.agentService() != null) {
+            AgentInfo defaultAgent = context.agentService().currentDefault();
+            if (defaultAgent != null
+                    && defaultAgent.getId() != null
+                    && !defaultAgent.getId().isBlank()) {
+                return defaultAgent.getId().trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the target working directory for execution.
+     *
+     * @param pathInput User-specified working directory path or null
+     * @param runtimeContext Per-call AgentScope runtime context
+     * @return Resolved absolute Path
+     */
+    private Path resolveWorkingDirectory(String pathInput, RuntimeContext runtimeContext) {
+        if (pathInput != null && !pathInput.isBlank()) {
+            Path custom = Paths.get(FileNameUtils.expandUserHome(pathInput.trim()));
+            if (custom.isAbsolute()) {
+                return custom.normalize();
+            }
+            Path base = getProjectOrWorkspaceBase(runtimeContext);
+            return base.resolve(custom).normalize();
+        }
+        return getProjectOrWorkspaceBase(runtimeContext);
+    }
+
+    /**
+     * Retrieves the base directory from the active session project or falls back to working
+     * directory.
+     */
+    private Path getProjectOrWorkspaceBase(RuntimeContext runtimeContext) {
+        if (runtimeContext != null) {
+            ProjectInfo runtimeProject = runtimeContext.get(ProjectInfo.class);
+            if (runtimeProject != null) {
+                Path resolved = resolveDirectoryIfExists(runtimeProject.getBaseDirectory());
+                if (resolved != null) {
+                    return resolved;
                 }
             }
         }
+        if (context != null
+                && context.chatService() != null
+                && context.chatService().toolRuntimeContext() != null) {
+            ProjectInfo project = context.chatService().toolRuntimeContext().currentProject();
+            Path resolved = resolveDirectoryIfExists(project.getBaseDirectory());
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+        if (context != null && context.projectService() != null) {
+            ProjectInfo project = context.projectService().currentDefault();
+            Path resolved = resolveDirectoryIfExists(project.getBaseDirectory());
+            if (resolved != null) {
+                return resolved;
+            }
+        }
         return Paths.get(".").toAbsolutePath().normalize();
+    }
+
+    private static Path resolveDirectoryIfExists(String rawDirectory) {
+        if (rawDirectory == null || rawDirectory.isBlank()) {
+            return null;
+        }
+        Path projectDir =
+                Paths.get(FileNameUtils.expandUserHome(rawDirectory)).toAbsolutePath().normalize();
+        if (Files.exists(projectDir) && Files.isDirectory(projectDir)) {
+            return projectDir;
+        }
+        return null;
     }
 }

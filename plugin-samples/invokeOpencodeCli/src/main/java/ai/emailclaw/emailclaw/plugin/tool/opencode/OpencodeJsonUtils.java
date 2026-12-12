@@ -10,6 +10,7 @@
  */
 package ai.emailclaw.emailclaw.plugin.tool.opencode;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -136,6 +137,100 @@ public final class OpencodeJsonUtils {
     }
 
     /**
+     * Extracts the OpenCode session/conversation ID from raw stdout or NDJSON output.
+     *
+     * @param rawOutput Raw output text or NDJSON event lines
+     * @return Extracted session ID, or {@code null} if not present
+     */
+    public static String extractConversationId(String rawOutput) {
+        if (rawOutput == null || rawOutput.isBlank()) {
+            return null;
+        }
+        String[] lines = rawOutput.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String trimmed = lines[i].trim();
+            if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+                continue;
+            }
+            try {
+                JsonNode node = MAPPER.readTree(trimmed);
+                String id = extractConversationId(node);
+                if (id != null) {
+                    return id;
+                }
+            } catch (Exception ignored) {
+                // Continue scanning remaining lines.
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Extracts an OpenCode session/conversation ID from a parsed JSON node.
+     *
+     * <p>OpenCode NDJSON events expose {@code sessionID} at the top level and inside {@code part}.
+     *
+     * @param node Parsed JSON tree
+     * @return Session ID if found, otherwise {@code null}
+     */
+    public static String extractConversationId(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (node.isArray()) {
+            for (int i = node.size() - 1; i >= 0; i--) {
+                String nested = extractConversationId(node.get(i));
+                if (nested != null) {
+                    return nested;
+                }
+            }
+            return null;
+        }
+        String direct =
+                firstNonBlankField(
+                        node,
+                        "sessionID",
+                        "sessionId",
+                        "session_id",
+                        "conversation_id",
+                        "conversationId");
+        if (direct != null) {
+            return direct;
+        }
+        String[] nestedKeys = {"part", "session", "result", "data", "metadata"};
+        for (String key : nestedKeys) {
+            JsonNode child = node.get(key);
+            if (child != null && child.isObject()) {
+                String nested =
+                        firstNonBlankField(
+                                child,
+                                "sessionID",
+                                "sessionId",
+                                "session_id",
+                                "conversation_id",
+                                "conversationId");
+                if (nested != null) {
+                    return nested;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonBlankField(JsonNode node, String... fieldNames) {
+        for (String field : fieldNames) {
+            JsonNode value = node.get(field);
+            if (value != null && !value.isNull()) {
+                String text = value.asString("");
+                if (!text.isBlank()) {
+                    return text.trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Creates a standardized JSON error response.
      *
      * @param errorMessage Descriptive error message
@@ -143,15 +238,32 @@ public final class OpencodeJsonUtils {
      * @return JSON string representing the error
      */
     public static String createErrorJson(String errorMessage, int exitCode) {
+        return createErrorJson(errorMessage, exitCode, null, null);
+    }
+
+    /**
+     * Creates a standardized JSON error response with optional session continuation metadata.
+     *
+     * @param errorMessage Descriptive error message
+     * @param exitCode Process exit code
+     * @param conversationId Optional OpenCode session ID captured before failure
+     * @param lastStageSummary Optional diagnostic summary of the last execution phase
+     * @return JSON string representing the error
+     */
+    public static String createErrorJson(
+            String errorMessage, int exitCode, String conversationId, String lastStageSummary) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("success", false);
+        payload.put("error", errorMessage != null ? errorMessage : "Unknown error");
+        payload.put("exitCode", exitCode);
+        if (conversationId != null && !conversationId.isBlank()) {
+            payload.put("conversation_id", conversationId);
+        }
+        if (lastStageSummary != null && !lastStageSummary.isBlank()) {
+            payload.put("last_stage_summary", lastStageSummary);
+        }
         try {
-            return MAPPER.writeValueAsString(
-                    Map.of(
-                            "success",
-                            false,
-                            "error",
-                            errorMessage != null ? errorMessage : "Unknown error",
-                            "exitCode",
-                            exitCode));
+            return MAPPER.writeValueAsString(payload);
         } catch (Exception e) {
             LOGGER.log(Level.WARNING, "Failed to serialize error response to JSON", e);
             return "{\"success\":false,\"error\":\""
@@ -159,6 +271,59 @@ public final class OpencodeJsonUtils {
                     + "\",\"exitCode\":"
                     + exitCode
                     + "}";
+        }
+    }
+
+    /**
+     * Creates a structured timeout JSON response carrying the captured session ID, timeout budget,
+     * and last stage summary so upper-layer orchestrators can gracefully resume the interrupted task.
+     *
+     * @param timeoutReason Dual-layer timeout classification ({@link
+     *     OpencodeTimeoutReason#IDLE_TIMEOUT} or {@link OpencodeTimeoutReason#HARD_TIMEOUT})
+     * @param errorMessage Descriptive timeout message
+     * @param hardTimeoutSeconds Configured hard wall-clock timeout in seconds
+     * @param idleTimeoutSeconds Configured inactivity idle timeout in seconds
+     * @param conversationId Captured OpenCode session ID, if any
+     * @param lastStageSummary Last observed execution stage summary, if any
+     * @param partialOutput Optional partial text captured prior to termination
+     * @return JSON string representing the timeout state
+     */
+    public static String createTimeoutJson(
+            OpencodeTimeoutReason timeoutReason,
+            String errorMessage,
+            int hardTimeoutSeconds,
+            int idleTimeoutSeconds,
+            String conversationId,
+            String lastStageSummary,
+            String partialOutput) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        boolean resumable = conversationId != null && !conversationId.isBlank();
+        payload.put("success", false);
+        payload.put("timedOut", true);
+        payload.put(
+                "timeoutReason",
+                timeoutReason != null
+                        ? timeoutReason.name()
+                        : OpencodeTimeoutReason.HARD_TIMEOUT.name());
+        payload.put("resumable", resumable);
+        payload.put("error", errorMessage != null ? errorMessage : "Execution timed out");
+        payload.put("exitCode", -1);
+        payload.put("hardTimeoutSeconds", hardTimeoutSeconds);
+        payload.put("idleTimeoutSeconds", idleTimeoutSeconds);
+        if (resumable) {
+            payload.put("conversation_id", conversationId.trim());
+        }
+        if (lastStageSummary != null && !lastStageSummary.isBlank()) {
+            payload.put("last_stage_summary", lastStageSummary.trim());
+        }
+        if (partialOutput != null && !partialOutput.isBlank()) {
+            payload.put("partial_output", partialOutput);
+        }
+        try {
+            return MAPPER.writeValueAsString(payload);
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "Failed to serialize timeout response to JSON", e);
+            return createErrorJson(errorMessage, -1, conversationId, lastStageSummary);
         }
     }
 

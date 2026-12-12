@@ -102,11 +102,21 @@ public class InvokeAntigravityCliPlugin extends AbstractToolPlugin {
                         "General"),
                 new ConfigFieldDescriptor(
                         "default_timeout",
-                        "Default Timeout (Seconds)",
+                        "Default Hard Timeout (Seconds)",
                         ConfigFieldDescriptor.FieldType.INTEGER,
                         false,
-                        300,
-                        "Default execution timeout in seconds.",
+                        InvokeAntigravityCliTool.DEFAULT_TIMEOUT_SECONDS,
+                        "Default wall-clock hard execution timeout in seconds (aligned with"
+                                + " AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()).",
+                        "General"),
+                new ConfigFieldDescriptor(
+                        "default_idle_timeout",
+                        "Default Idle Timeout (Seconds)",
+                        ConfigFieldDescriptor.FieldType.INTEGER,
+                        false,
+                        InvokeAntigravityCliTool.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        "Inactivity timeout in seconds without any stream-json event before"
+                                + " terminating a stalled CLI process.",
                         "General"),
                 new ConfigFieldDescriptor(
                         "dangerously_skip_permissions",

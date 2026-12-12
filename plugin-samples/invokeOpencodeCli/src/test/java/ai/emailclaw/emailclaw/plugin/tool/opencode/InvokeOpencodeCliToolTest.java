@@ -15,15 +15,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import ai.emailclaw.emailclaw.model.AgentConfiguration;
+import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.plugin.PluginRegistry;
 import ai.emailclaw.emailclaw.plugin.PluginStatus;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -46,18 +53,12 @@ class InvokeOpencodeCliToolTest {
         AtomicReference<Boolean> capturedContinue = new AtomicReference<>();
 
         OpencodeProcessRunner mockRunner =
-                (cliPath,
-                        prompt,
-                        workingDirectory,
-                        model,
-                        timeoutSeconds,
-                        extraArgs,
-                        continueLastSession) -> {
-                    capturedCliPath.set(cliPath);
-                    capturedPrompt.set(prompt);
-                    capturedWorkingDir.set(workingDirectory);
-                    capturedModel.set(model);
-                    capturedContinue.set(continueLastSession);
+                request -> {
+                    capturedCliPath.set(request.cliPath());
+                    capturedPrompt.set(request.prompt());
+                    capturedWorkingDir.set(request.workingDirectory());
+                    capturedModel.set(request.model());
+                    capturedContinue.set(request.continueLastSession());
                     return new OpencodeExecutionResult(
                             0,
                             "```json\n"
@@ -90,30 +91,28 @@ class InvokeOpencodeCliToolTest {
         assertFalse(resultBlock.getOutput().isEmpty());
         String outputText = ((TextBlock) resultBlock.getOutput().get(0)).getText();
         JsonNode node = MAPPER.readTree(outputText);
-        assertEquals("main.py", node.get("file").asText());
-        assertEquals("Entry point for the application", node.get("summary").asText());
+        assertEquals("main.py", node.get("file").asString());
+        assertEquals("Entry point for the application", node.get("summary").asString());
     }
 
     @Test
     @DisplayName("Tool invocation should handle timeout gracefully with error ToolResultBlock")
     void testToolTimeoutHandling() throws Exception {
         OpencodeProcessRunner timeoutRunner =
-                (cliPath,
-                        prompt,
-                        workingDirectory,
-                        model,
-                        timeoutSeconds,
-                        extraArgs,
-                        continueLastSession) ->
+                request ->
                         new OpencodeExecutionResult(
                                 -1,
                                 "",
                                 "Process killed due to timeout",
                                 true,
                                 false,
-                                "OpenCode CLI execution timed out after "
-                                        + timeoutSeconds
-                                        + " seconds.");
+                                "OpenCode CLI execution exceeded hard timeout of "
+                                        + request.hardTimeoutSeconds()
+                                        + " seconds.",
+                                OpencodeTimeoutReason.HARD_TIMEOUT,
+                                "ses_timeout_123",
+                                "Tool [bash] running (mvn compile)",
+                                null);
 
         InvokeOpencodeCliTool tool = new InvokeOpencodeCliTool(null, timeoutRunner, "opencode", 10);
         ToolResultBlock errorBlock =
@@ -122,12 +121,19 @@ class InvokeOpencodeCliToolTest {
         assertNotNull(errorBlock);
         assertEquals(ToolResultState.ERROR, errorBlock.getState());
         assertEquals(true, errorBlock.getMetadata().get("timedOut"));
+        assertEquals("HARD_TIMEOUT", errorBlock.getMetadata().get("timeoutReason"));
+        assertEquals("ses_timeout_123", errorBlock.getMetadata().get("conversationId"));
         assertEquals(-1, errorBlock.getMetadata().get("exitCode"));
 
         String outputText = ((TextBlock) errorBlock.getOutput().get(0)).getText();
         JsonNode node = MAPPER.readTree(outputText);
         assertFalse(node.get("success").asBoolean());
-        assertTrue(node.get("error").asText().contains("timed out"));
+        assertTrue(node.get("timedOut").asBoolean());
+        assertTrue(node.get("resumable").asBoolean());
+        assertEquals("ses_timeout_123", node.get("conversation_id").asString());
+        assertEquals(
+                "Tool [bash] running (mvn compile)", node.get("last_stage_summary").asString());
+        assertTrue(node.get("error").asString().contains("timed out"));
         assertEquals(-1, node.get("exitCode").asInt());
     }
 
@@ -144,7 +150,7 @@ class InvokeOpencodeCliToolTest {
         String outputText = ((TextBlock) errorBlock.getOutput().get(0)).getText();
         JsonNode node = MAPPER.readTree(outputText);
         assertFalse(node.get("success").asBoolean());
-        assertTrue(node.get("error").asText().contains("empty"));
+        assertTrue(node.get("error").asString().contains("empty"));
     }
 
     @Test
@@ -193,7 +199,7 @@ class InvokeOpencodeCliToolTest {
         JsonNode ndjsonNode = MAPPER.readTree(ndjsonResult);
         assertTrue(ndjsonNode.isArray());
         assertEquals(2, ndjsonNode.size());
-        assertEquals("step_start", ndjsonNode.get(0).get("type").asText());
+        assertEquals("step_start", ndjsonNode.get(0).get("type").asString());
 
         // Mixed text surrounding JSON object
         String surrounded = "Here is the result:\n{\"key\":\"value\"}\nDone!";
@@ -209,46 +215,297 @@ class InvokeOpencodeCliToolTest {
         String rawJson = OpencodeJsonUtils.extractCleanJson(raw);
         JsonNode rawNode = MAPPER.readTree(rawJson);
         assertTrue(rawNode.get("success").asBoolean());
-        assertEquals("Plain text output from command", rawNode.get("rawOutput").asText());
+        assertEquals("Plain text output from command", rawNode.get("rawOutput").asString());
     }
 
     @Test
     @DisplayName(
-            "DefaultOpencodeProcessRunner buildCommand should automatically inject --auto and"
-                    + " --continue and format arguments")
+            "DefaultOpencodeProcessRunner buildCommand should enforce session isolation and"
+                    + " --format json by default")
     void testDefaultOpencodeProcessRunnerBuildCommand() {
         DefaultOpencodeProcessRunner runner = new DefaultOpencodeProcessRunner(path -> path);
 
-        // 1. Standard prompt with continueLastSession=true
-        var cmd1 = runner.buildCommand("opencode", "say hello", null, null, true);
+        // 1. Default isolated invocation without continueLastSession or conversation
+        var cmdDefault =
+                runner.buildCommand("opencode", "say hello", null, null, null, false, null);
         assertEquals(
-                java.util.List.of("opencode", "run", "--continue", "--auto", "say hello"), cmd1);
+                List.of("opencode", "run", "--format", "json", "--auto", "say hello"), cmdDefault);
 
-        // 2. Prompt with model and continueLastSession=false
-        var cmd2 = runner.buildCommand("opencode", "explain code", "openai/gpt-4o", null, false);
+        // 2. Explicit continueLastSession=true appends --continue
+        var cmdContinue =
+                runner.buildCommand("opencode", "say hello", null, null, null, true, null);
         assertEquals(
-                java.util.List.of(
-                        "opencode", "run", "-m", "openai/gpt-4o", "--auto", "explain code"),
-                cmd2);
+                List.of("opencode", "run", "--continue", "--format", "json", "--auto", "say hello"),
+                cmdContinue);
 
-        // 3. Extra args containing --auto and --continue should not duplicate flags
-        var cmd3 =
+        // 3. Model, effort (--variant), and explicit sessionID (--session) strip conflicting -c
+        var cmdSession =
                 runner.buildCommand(
-                        "my-opencode",
-                        "test task",
-                        "claude-3-5",
-                        "--auto --verbose --continue",
-                        true);
+                        "opencode",
+                        "explain code",
+                        "openai/gpt-4o",
+                        "high",
+                        "-c --auto --verbose",
+                        true,
+                        "ses_abc123");
         assertEquals(
-                java.util.List.of(
-                        "my-opencode",
+                List.of(
+                        "opencode",
                         "run",
+                        "--session",
+                        "ses_abc123",
                         "-m",
-                        "claude-3-5",
+                        "openai/gpt-4o",
+                        "--variant",
+                        "high",
+                        "--format",
+                        "json",
                         "--auto",
                         "--verbose",
-                        "--continue",
-                        "test task"),
-                cmd3);
+                        "explain code"),
+                cmdSession);
+    }
+
+    @Test
+    @DisplayName(
+            "Session isolation: fresh sessions omit --continue, auto-resume cached sessionID per"
+                    + " Emailclaw scope, and honor new_session=true")
+    void testSessionIsolationAndAutoResume() {
+        List<OpencodeExecutionRequest> requests = new ArrayList<>();
+        OpencodeProcessRunner recordingRunner =
+                request -> {
+                    requests.add(request);
+                    String emittedId =
+                            request.conversation() != null
+                                    ? request.conversation()
+                                    : ("ses_project_" + requests.size());
+                    if (request.onConversationIdDiscovered() != null) {
+                        request.onConversationIdDiscovered().accept(emittedId);
+                    }
+                    return new OpencodeExecutionResult(
+                            0,
+                            "{\"type\":\"text\",\"sessionID\":\""
+                                    + emittedId
+                                    + "\",\"part\":{\"text\":\"ok\"}}",
+                            "",
+                            false,
+                            true,
+                            null,
+                            OpencodeTimeoutReason.NONE,
+                            emittedId,
+                            "Step #0 finished (reason=stop)",
+                            null);
+                };
+
+        InvokeOpencodeCliTool tool =
+                new InvokeOpencodeCliTool(
+                        null, recordingRunner, "opencode", 1800, 180, new OpencodeSessionCache());
+
+        ProjectInfo projectA = new ProjectInfo();
+        projectA.setId("proj-A");
+        ProjectInfo projectB = new ProjectInfo();
+        projectB.setId("proj-B");
+
+        RuntimeContext ctxA =
+                RuntimeContext.builder()
+                        .sessionId("email-sess-1")
+                        .put(ProjectInfo.class, projectA)
+                        .build();
+        RuntimeContext ctxB =
+                RuntimeContext.builder()
+                        .sessionId("email-sess-1")
+                        .put(ProjectInfo.class, projectB)
+                        .build();
+
+        // Turn 1 in Project A: fresh isolated session
+        tool.invokeOpencodeCli(
+                ctxA, "first prompt", null, null, null, null, null, null, null, null, null);
+        assertFalse(requests.get(0).continueLastSession());
+        assertEquals(null, requests.get(0).conversation());
+
+        // Turn 2 in Project A: auto-resumes cached ses_project_1
+        tool.invokeOpencodeCli(
+                ctxA, "second prompt", null, null, null, null, null, null, null, null, null);
+        assertFalse(requests.get(1).continueLastSession());
+        assertEquals("ses_project_1", requests.get(1).conversation());
+
+        // Turn 1 in Project B with identical Emailclaw sessionId: strictly isolated!
+        tool.invokeOpencodeCli(
+                ctxB, "project B prompt", null, null, null, null, null, null, null, null, null);
+        assertFalse(requests.get(2).continueLastSession());
+        assertEquals(null, requests.get(2).conversation());
+
+        // Explicit new_session=true clears cached session for Project A
+        tool.invokeOpencodeCli(
+                ctxA, "reset prompt", null, null, null, null, null, null, null, null, true);
+        assertFalse(requests.get(3).continueLastSession());
+        assertEquals(null, requests.get(3).conversation());
+    }
+
+    @Test
+    @DisplayName(
+            "Timeout ceiling should dynamically inherit"
+                    + " AgentConfiguration.effectiveTaskExecutionTimeoutSeconds")
+    void testDynamicTimeoutInheritanceFromAgentConfiguration() {
+        AtomicReference<OpencodeExecutionRequest> captured = new AtomicReference<>();
+        OpencodeProcessRunner runner =
+                request -> {
+                    captured.set(request);
+                    return new OpencodeExecutionResult(0, "{}", "", false, true, null);
+                };
+
+        InvokeOpencodeCliTool tool =
+                new InvokeOpencodeCliTool(
+                        null, runner, "opencode", 1800, 180, new OpencodeSessionCache());
+
+        AgentConfiguration config = new AgentConfiguration();
+        config.setTaskExecutionTimeoutSeconds(1234);
+        RuntimeContext runtimeContext =
+                RuntimeContext.builder()
+                        .sessionId("sess-timeout")
+                        .put(AgentConfiguration.class, config)
+                        .build();
+
+        tool.invokeOpencodeCli(
+                runtimeContext,
+                "check timeout",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null);
+
+        assertEquals(1234, captured.get().hardTimeoutSeconds());
+        assertEquals(180, captured.get().idleTimeoutSeconds());
+    }
+
+    @Test
+    @DisplayName(
+            "OpencodeStreamEventParser and OpencodeJsonUtils should capture sessionID immediately"
+                    + " from OpenCode NDJSON events")
+    void testStreamEventParserAndConversationExtraction() {
+        List<String> discovered = new ArrayList<>();
+        OpencodeStreamEventParser parser = new OpencodeStreamEventParser(discovered::add);
+
+        assertTrue(
+                parser.acceptLine(
+                        "{\"type\":\"step_start\",\"timestamp\":1767000000,\"sessionID\":\"ses_stream_99\","
+                            + "\"part\":{\"type\":\"step-start\"}}"));
+        assertTrue(
+                parser.acceptLine(
+                        "{\"type\":\"tool_use\",\"sessionID\":\"ses_stream_99\",\"part\":{\"tool\":\"read\","
+                            + "\"callID\":\"call_1\",\"state\":{\"status\":\"completed\",\"title\":\"README.md\"}}}"));
+        assertTrue(
+                parser.acceptLine(
+                        "{\"type\":\"text\",\"sessionID\":\"ses_stream_99\",\"part\":{\"text\":\"Done\"}}"));
+        assertTrue(
+                parser.acceptLine(
+                        "{\"type\":\"step_finish\",\"sessionID\":\"ses_stream_99\",\"part\":{\"reason\":\"stop\"}}"));
+
+        assertEquals(List.of("ses_stream_99"), discovered);
+        OpencodeStreamSummary summary = parser.snapshot();
+        assertEquals("ses_stream_99", summary.conversationId());
+        assertEquals("SUCCESS", summary.terminalStatus());
+        assertEquals("Done", summary.finalResponse());
+        assertEquals(1, summary.toolCallCount());
+        assertEquals("read", summary.lastToolName());
+        assertEquals(4, summary.totalEvents());
+
+        assertEquals(
+                "ses_fallback_77",
+                OpencodeJsonUtils.extractConversationId(
+                        "{\"type\":\"step_start\",\"part\":{\"sessionID\":\"ses_fallback_77\"}}"));
+    }
+
+    @Test
+    @DisplayName(
+            "DefaultOpencodeProcessRunner should enforce idle timeout with immediate sessionID"
+                    + " capture and SIGTERM")
+    void testRealProcessIdleTimeoutAndGracefulSigterm(@TempDir Path tempDir) throws Exception {
+        Path script = tempDir.resolve("opencode-idle-test.sh");
+        Files.writeString(
+                script,
+                """
+                #!/bin/sh
+                trap 'exit 0' TERM
+                echo '{"type":"step_start","sessionID":"ses_idle_42","part":{"type":"step-start"}}'
+                while true; do
+                  sleep 0.2
+                done
+                """);
+        script.toFile().setExecutable(true);
+
+        DefaultOpencodeProcessRunner runner = new DefaultOpencodeProcessRunner(path -> path, 2);
+        List<String> callbackIds = new ArrayList<>();
+
+        OpencodeExecutionResult result =
+                runner.execute(
+                        new OpencodeExecutionRequest(
+                                script.toAbsolutePath().toString(),
+                                "run idle test",
+                                tempDir,
+                                null,
+                                null,
+                                10,
+                                1,
+                                null,
+                                false,
+                                null,
+                                callbackIds::add));
+
+        assertTrue(result.timedOut());
+        assertEquals(OpencodeTimeoutReason.IDLE_TIMEOUT, result.timeoutReason());
+        assertEquals("ses_idle_42", result.conversationId());
+        assertEquals(List.of("ses_idle_42"), callbackIds);
+    }
+
+    @Test
+    @DisplayName(
+            "DefaultOpencodeProcessRunner should reset idle watchdog on NDJSON heartbeats and"
+                    + " enforce hard timeout with SIGKILL fallback")
+    void testRealProcessHeartbeatResetsIdleAndHardTimeoutSigkill(@TempDir Path tempDir)
+            throws Exception {
+        Path script = tempDir.resolve("opencode-hard-test.sh");
+        Files.writeString(
+                script,
+                """
+                #!/bin/sh
+                trap '' TERM
+                echo '{"type":"step_start","sessionID":"ses_hard_88","part":{"type":"step-start"}}'
+                sleep 1
+                echo '{"type":"tool_use","sessionID":"ses_hard_88","part":{"tool":"bash","callID":"c1","state":{"status":"running"}}}'
+                sleep 1
+                echo '{"type":"text","sessionID":"ses_hard_88","part":{"text":"still working"}}'
+                while true; do
+                  sleep 0.2
+                done
+                """);
+        script.toFile().setExecutable(true);
+
+        DefaultOpencodeProcessRunner runner = new DefaultOpencodeProcessRunner(path -> path, 1);
+        OpencodeExecutionResult result =
+                runner.execute(
+                        new OpencodeExecutionRequest(
+                                script.toAbsolutePath().toString(),
+                                "run hard timeout test",
+                                tempDir,
+                                null,
+                                null,
+                                3,
+                                2,
+                                null,
+                                false,
+                                null,
+                                null));
+
+        assertTrue(result.timedOut());
+        assertEquals(OpencodeTimeoutReason.HARD_TIMEOUT, result.timeoutReason());
+        assertEquals("ses_hard_88", result.conversationId());
+        assertNotNull(result.streamSummary());
+        assertTrue(result.streamSummary().totalEvents() >= 2);
     }
 }
