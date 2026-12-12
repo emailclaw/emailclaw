@@ -10,6 +10,7 @@
  */
 package ai.emailclaw.emailclaw.plugin.tool.antigravity;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -139,25 +140,77 @@ public final class AntigravityJsonUtils {
         }
         try {
             JsonNode root = MAPPER.readTree(jsonOutput);
-            if (root == null) {
-                return null;
+            String id = extractConversationId(root);
+            if (id != null) {
+                return id;
             }
-            if (root.isObject()) {
-                return readConversationIdFromObject(root);
+        } catch (Exception e) {
+            LOGGER.log(
+                    Level.FINE,
+                    "Full payload was not a single JSON document; trying NDJSON line scan",
+                    e);
+        }
+
+        // NDJSON fallback for multi-line stream-json output
+        String[] lines = jsonOutput.split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].trim();
+            if (!line.startsWith("{")) {
+                continue;
             }
-            if (root.isArray()) {
-                for (int i = root.size() - 1; i >= 0; i--) {
-                    JsonNode element = root.get(i);
-                    if (element != null && element.isObject()) {
-                        String id = readConversationIdFromObject(element);
-                        if (id != null) {
-                            return id;
-                        }
+            try {
+                JsonNode lineNode = MAPPER.readTree(line);
+                String id = extractConversationId(lineNode);
+                if (id != null) {
+                    return id;
+                }
+            } catch (Exception ignored) {
+                // Ignore malformed partial line
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Extracts the Antigravity CLI conversation/session ID from a parsed {@link JsonNode}.
+     *
+     * <p>Checks top-level keys as well as nested {@code result}, {@code step_update}, and {@code
+     * init} event payloads emitted by {@code --output-format stream-json}.
+     *
+     * @param root Parsed JSON node (object or array)
+     * @return Extracted non-blank conversation/session ID, or {@code null} if absent
+     */
+    public static String extractConversationId(JsonNode root) {
+        if (root == null) {
+            return null;
+        }
+        if (root.isObject()) {
+            String direct = readConversationIdFromObject(root);
+            if (direct != null) {
+                return direct;
+            }
+            String[] nestedKeys = {"result", "step_update", "init"};
+            for (String nestedKey : nestedKeys) {
+                JsonNode nested = root.get(nestedKey);
+                if (nested != null && nested.isObject()) {
+                    String nestedId = readConversationIdFromObject(nested);
+                    if (nestedId != null) {
+                        return nestedId;
                     }
                 }
             }
-        } catch (Exception e) {
-            LOGGER.log(Level.FINE, "Unable to parse conversation ID from CLI output", e);
+            return null;
+        }
+        if (root.isArray()) {
+            for (int i = root.size() - 1; i >= 0; i--) {
+                JsonNode element = root.get(i);
+                if (element != null && element.isObject()) {
+                    String id = extractConversationId(element);
+                    if (id != null) {
+                        return id;
+                    }
+                }
+            }
         }
         return null;
     }
@@ -184,15 +237,34 @@ public final class AntigravityJsonUtils {
      * @return JSON string representing the error
      */
     public static String createErrorJson(String errorMessage, int exitCode) {
+        return createErrorJson(errorMessage, exitCode, null, null);
+    }
+
+    /**
+     * Creates a standardized JSON error response with optional resumable session context.
+     *
+     * @param errorMessage Descriptive error message
+     * @param exitCode Process exit code
+     * @param conversationId Captured Antigravity conversation ID, or {@code null}
+     * @param lastStageSummary Last observed execution stage summary, or {@code null}
+     * @return JSON string representing the error and recovery context
+     */
+    public static String createErrorJson(
+            String errorMessage, int exitCode, String conversationId, String lastStageSummary) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("success", false);
+        payload.put("error", errorMessage != null ? errorMessage : "Unknown error");
+        payload.put("exitCode", exitCode);
+        boolean resumable = conversationId != null && !conversationId.isBlank();
+        payload.put("resumable", resumable);
+        if (resumable) {
+            payload.put("conversation_id", conversationId.trim());
+        }
+        if (lastStageSummary != null && !lastStageSummary.isBlank()) {
+            payload.put("last_stage_summary", lastStageSummary.trim());
+        }
         try {
-            return MAPPER.writeValueAsString(
-                    Map.of(
-                            "success",
-                            false,
-                            "error",
-                            errorMessage != null ? errorMessage : "Unknown error",
-                            "exitCode",
-                            exitCode));
+            return MAPPER.writeValueAsString(payload);
         } catch (Exception e) {
             LOGGER.log(Level.WARNING, "Failed to serialize error response to JSON", e);
             return "{\"success\":false,\"error\":\""
@@ -200,6 +272,61 @@ public final class AntigravityJsonUtils {
                     + "\",\"exitCode\":"
                     + exitCode
                     + "}";
+        }
+    }
+
+    /**
+     * Creates a structured JSON timeout payload preserving captured {@code conversation_id} and
+     * stage summary so callers can resume the interrupted session gracefully.
+     *
+     * @param reason Timeout classification ({@link AntigravityTimeoutReason#IDLE_TIMEOUT} or {@link
+     *     AntigravityTimeoutReason#HARD_TIMEOUT})
+     * @param errorMessage Human-readable timeout diagnostic message
+     * @param hardTimeoutSeconds Effective wall-clock hard timeout in seconds
+     * @param idleTimeoutSeconds Effective inactivity heartbeat timeout in seconds
+     * @param conversationId Captured Antigravity conversation ID, or {@code null}
+     * @param lastStageSummary Last observed execution stage summary, or {@code null}
+     * @param partialResponseTail Optional accumulated partial response text
+     * @return Structured JSON string describing the timeout and resumption details
+     */
+    public static String createTimeoutJson(
+            AntigravityTimeoutReason reason,
+            String errorMessage,
+            int hardTimeoutSeconds,
+            int idleTimeoutSeconds,
+            String conversationId,
+            String lastStageSummary,
+            String partialResponseTail) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("success", false);
+        payload.put("timedOut", true);
+        payload.put(
+                "timeoutReason",
+                reason != null ? reason.name() : AntigravityTimeoutReason.HARD_TIMEOUT.name());
+        boolean resumable = conversationId != null && !conversationId.isBlank();
+        payload.put("resumable", resumable);
+        if (resumable) {
+            payload.put("conversation_id", conversationId.trim());
+        }
+        if (lastStageSummary != null && !lastStageSummary.isBlank()) {
+            payload.put("last_stage_summary", lastStageSummary.trim());
+        }
+        if (partialResponseTail != null && !partialResponseTail.isBlank()) {
+            String trimmedTail = partialResponseTail.trim();
+            if (trimmedTail.length() > 1000) {
+                trimmedTail = "..." + trimmedTail.substring(trimmedTail.length() - 1000);
+            }
+            payload.put("partial_response_tail", trimmedTail);
+        }
+        payload.put("hardTimeoutSeconds", hardTimeoutSeconds);
+        payload.put("idleTimeoutSeconds", idleTimeoutSeconds);
+        payload.put("exitCode", -1);
+        payload.put("error", errorMessage != null ? errorMessage : "Execution timed out.");
+        try {
+            return MAPPER.writeValueAsString(payload);
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "Failed to serialize timeout response to JSON", e);
+            return createErrorJson(errorMessage, -1, conversationId, lastStageSummary);
         }
     }
 

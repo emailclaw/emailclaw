@@ -18,10 +18,22 @@ import java.nio.file.Path;
  * <p>Enables clean abstraction and dependency injection (Pure DI) so that process execution
  * strategies can be tested or swapped without modifying core tool logic.
  */
+@FunctionalInterface
 public interface AntigravityProcessRunner {
 
     /**
-     * Executes the Antigravity CLI process with the specified command arguments.
+     * Executes the Antigravity CLI process according to the specified {@link
+     * AntigravityExecutionRequest}, supporting dual-layer timeouts (idle heartbeat and hard
+     * wall-clock limit) and incremental {@code stream-json} parsing.
+     *
+     * @param request Immutable execution request specification
+     * @return An immutable {@link AntigravityExecutionResult} capturing status, output, and
+     *     resumable stream metadata
+     */
+    AntigravityExecutionResult execute(AntigravityExecutionRequest request);
+
+    /**
+     * Backward-compatible overload using the default idle timeout and no live discovery callback.
      *
      * @param cliPath Path or binary name of the Antigravity CLI (default 'agy')
      * @param prompt The effective prompt passed to the CLI in headless print mode
@@ -29,14 +41,15 @@ public interface AntigravityProcessRunner {
      * @param model Optional model for the current CLI session ({@code --model})
      * @param effort Optional reasoning effort for the current CLI session ({@code --effort}:
      *     low|medium|high|xhigh|max)
-     * @param timeoutSeconds Execution timeout limit in seconds
-     * @param dangerouslySkipPermissions Whether to automatically pass --dangerously-skip-permissions
+     * @param timeoutSeconds Hard execution timeout limit in seconds
+     * @param dangerouslySkipPermissions Whether to pass {@code --dangerously-skip-permissions}
      * @param extraArgs Optional additional CLI flags or arguments
      * @param continueLastSession Whether to resume the most recent conversation (-c / --continue)
      * @param conversation Optional conversation/session ID to resume via {@code --conversation}
-     * @return An immutable {@link AntigravityExecutionResult} capturing the execution status and output
+     * @return An immutable {@link AntigravityExecutionResult} capturing the execution status and
+     *     output
      */
-    AntigravityExecutionResult execute(
+    default AntigravityExecutionResult execute(
             String cliPath,
             String prompt,
             Path workingDirectory,
@@ -46,7 +59,22 @@ public interface AntigravityProcessRunner {
             boolean dangerouslySkipPermissions,
             String extraArgs,
             boolean continueLastSession,
-            String conversation);
+            String conversation) {
+        return execute(
+                new AntigravityExecutionRequest(
+                        cliPath,
+                        prompt,
+                        workingDirectory,
+                        model,
+                        effort,
+                        timeoutSeconds,
+                        DefaultAntigravityProcessRunner.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        dangerouslySkipPermissions,
+                        extraArgs,
+                        continueLastSession,
+                        conversation,
+                        null));
+    }
 
     /**
      * Overload for backward compatibility without an explicit reasoning effort override.
@@ -99,7 +127,8 @@ public interface AntigravityProcessRunner {
     }
 
     /**
-     * Overload for backward compatibility defaulting {@code continueLastSession} to true.
+     * Overload for backward compatibility defaulting {@code continueLastSession} to {@code false}
+     * for strict session isolation.
      */
     default AntigravityExecutionResult execute(
             String cliPath,
@@ -117,7 +146,7 @@ public interface AntigravityProcessRunner {
                 timeoutSeconds,
                 dangerouslySkipPermissions,
                 extraArgs,
-                true,
+                false,
                 null);
     }
 }

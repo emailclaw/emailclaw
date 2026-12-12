@@ -342,6 +342,9 @@ public class MessagePipeline {
                         if (agent != null) {
                             rcBuilder.put(AgentInfo.class, agent);
                         }
+                        if (config != null) {
+                            rcBuilder.put(AgentConfiguration.class, config);
+                        }
                         RuntimeContext runtimeContext = rcBuilder.build();
                         StreamingEventHandler currentHandler = eventHandler;
                         List<Msg> inputMsgs = userMsg != null ? List.of(userMsg) : List.of();

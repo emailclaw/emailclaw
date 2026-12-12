@@ -89,7 +89,8 @@ If you wish to customize the executable path, default timeout, or permission pol
   "enabled": true,
   "pluginConfig": {
     "cli_path": "agy",
-    "default_timeout": 300,
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
     "dangerously_skip_permissions": true
   }
 }
@@ -97,7 +98,8 @@ If you wish to customize the executable path, default timeout, or permission pol
 
 ### 4.3 Field Descriptions
 - `cli_path`: The command name or absolute path of the Antigravity CLI binary (default `"agy"`).
-- `default_timeout`: Execution timeout in seconds (default `300`).
+- `default_timeout`: Default hard wall-clock timeout in seconds (default `1800`, dynamically overridden by `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when running inside an Emailclaw session).
+- `default_idle_timeout`: Default inactivity heartbeat timeout in seconds with zero `stream-json` events before terminating a stalled process (default `180`).
 - `dangerously_skip_permissions`: Whether to automatically pass `--dangerously-skip-permissions` (default `true`, required for headless non-interactive runs).
 
 ---
@@ -106,21 +108,24 @@ If you wish to customize the executable path, default timeout, or permission pol
 
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **Yes** | - | Task description or prompt sent to Antigravity CLI (`--output-format json` is passed automatically unless overridden in `extra_args`). |
+| `prompt` | String | **Yes** | - | Task description or prompt sent to Antigravity CLI (`--output-format stream-json` is passed automatically unless overridden in `extra_args`). |
 | `cli_path` | String | No | `"agy"` | Optional executable path for the `agy` binary. |
 | `working_directory` | String | No | Project Base / `.` | Directory in which the CLI process executes. |
 | `model` | String | No | `null` | Optional model for the current CLI session (`--model`, e.g. `gemini-2.5-pro`). Omit or leave empty to use the `agy` default model. |
 | `effort` | String | No | `null` | Optional reasoning effort for the current CLI session (`--effort`: `low`, `medium`, `high`, `xhigh`, or `max`). Omit or leave empty to use the `agy` default effort. |
-| `timeout_seconds` | Integer | No | `300` | Optional timeout limit in seconds. |
+| `timeout_seconds` | Integer | No | `1800` (or Agent config) | Optional hard wall-clock timeout limit in seconds. Inherits `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when omitted. |
+| `idle_timeout_seconds` | Integer | No | `180` | Optional inactivity timeout in seconds without any `stream-json` event before terminating a stalled CLI process. |
 | `dangerously_skip_permissions` | Boolean | No | `true` | Whether to automatically pass `--dangerously-skip-permissions`. |
-| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--verbose`). Do not include `-c`, `--continue`, or `--conversation` when starting a new session. |
-| `continue_last_session` | Boolean | No | `true` | Whether to continue the most recent conversation (`-c` / `--continue`) when `conversation` is omitted. Set to `false` (and omit `conversation`) when starting a new session. |
-| `conversation` | String | No | `null` | Optional previous `agy` session/conversation ID to pass via `--conversation` (*Resume a previous conversation by ID*). Takes precedence over `-c`/`--continue`. Omit when starting a new session. |
+| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--verbose`). Do not include `-c` or `--continue` unless explicitly requested by the user. |
+| `continue_last_session` | Boolean | No | `false` | Whether to pass `-c`/`--continue` to continue the globally most recent external `agy` conversation. Defaults to `false` for strict project/session isolation; set `true` ONLY when explicitly requested. |
+| `conversation` | String | No | `null` | Optional previous `agy` `conversation_id` from the current Emailclaw session to pass via `--conversation` (*Resume a previous conversation by ID*). Takes precedence over `-c`/`--continue`. |
+| `new_session` | Boolean | No | `false` | Set `true` to force a brand-new isolated `agy` session even if the current Emailclaw session already has a cached `conversation_id`. |
 
-### Session Selection Rules
-1. **New session requested**: Do not pass `-c`, `--continue`, or `--conversation` (`continue_last_session=false`, omit `conversation`).
-2. **Continue with historical `agy` session ID**: If conversation history contains a session/conversation ID returned by `agy`, pass it via `conversation` (`--conversation <ID>`).
-3. **Continue without historical session ID**: If no historical `agy` session ID exists, use `continue_last_session=true` (adds `-c`, equivalent to `--continue`).
+### Session Isolation & Dual-Layer Timeout Rules
+1. **Strict isolation on first call**: On the first call in a new Emailclaw project or session without a cached/historical `agy` `conversation_id`, neither `-c`, `--continue`, nor `--conversation` is passed, preventing cross-project context pollution and cold-cache token penalties.
+2. **Same-session continuation**: As soon as `agy` emits its first `stream-json` event containing `conversation_id`, the ID is cached per `projectId::sessionId` so subsequent turns (and retries after timeout) automatically pass `--conversation <ID>`.
+3. **Explicit `-c` / `new_session`**: Pass `continue_last_session=true` only when explicitly resuming an external `agy` session via `-c`; pass `new_session=true` to reset and start a fresh session.
+4. **Dual-layer timeout & graceful shutdown**: Every NDJSON line resets the `idle_timeout_seconds` watchdog while `timeout_seconds` bounds total wall-clock duration. On timeout, `process.destroy()` (`SIGTERM`) is sent first for a 5-second grace period before escalating to `destroyForcibly()` (`SIGKILL`), and any captured `conversation_id` + `last_stage_summary` are returned for seamless resumption.
 
 ---
 

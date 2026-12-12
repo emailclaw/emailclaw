@@ -94,8 +94,9 @@ If you wish to customize the executable path or default timeout, you can edit Em
   "enabled": true,
   "pluginConfig": {
     "cli_path": "claude",
-    "default_timeout": 300,
-    "continue_last_session": true,
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
+    "continue_last_session": false,
     "permission_mode": "bypassPermissions"
   }
 }
@@ -103,8 +104,9 @@ If you wish to customize the executable path or default timeout, you can edit Em
 
 ### 4.3 Field Descriptions
 - `cli_path`: The command name or absolute path of the Claude Code CLI binary (default `"claude"`).
-- `default_timeout`: Execution timeout in seconds (default `300`).
-- `continue_last_session`: Whether to continue the last session by default (`-c` / `--continue`, default `true`).
+- `default_timeout`: Default hard wall-clock timeout in seconds (default `1800`, dynamically inherited from `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when running inside an Emailclaw session).
+- `default_idle_timeout`: Default inactivity heartbeat timeout in seconds with zero `stream-json` events before terminating a stalled process (default `180`).
+- `continue_last_session`: Whether to continue the external last session by default (`-c` / `--continue`, default `false` for strict session isolation).
 - `permission_mode`: Default permission mode for automated execution (default `"bypassPermissions"`).
 
 ---
@@ -113,20 +115,23 @@ If you wish to customize the executable path or default timeout, you can edit Em
 
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **Yes** | - | Task description or prompt sent to Claude Code CLI via `claude -p --output-format json [OPTIONS] [PROMPT]`. |
+| `prompt` | String | **Yes** | - | Task description or prompt sent to Claude Code CLI via `claude -p --output-format stream-json --verbose [OPTIONS] [PROMPT]`. |
 | `cli_path` | String | No | `claude` | Path or binary name for the Claude Code CLI executable. |
 | `model` | String | No | `null` | Optional model for the current session passed via `--model` (e.g. `sonnet`, `opus`, `haiku`, `fable`, or a full model name). Omit or leave empty to use the Claude Code default model. |
 | `effort` | String | No | `null` | Optional effort level for the current session passed via `--effort` (`low`, `medium`, `high`, `xhigh`, or `max`). Omit or leave empty to use the Claude Code default effort. |
 | `permission_mode` | String | No | `null` | Optional permission mode passed via `--permission-mode` (e.g. `bypassPermissions`, `auto`, `plan`, `acceptEdits`, `dontAsk`, `manual`). |
-| `timeout_seconds` | Integer | No | `300` | Optional timeout limit in seconds. |
-| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--dangerously-skip-permissions`, `--verbose`, `--bare`). Do not include `-c`, `--continue`, `-r`, or `--resume` when starting a new session. |
-| `continue_last_session` | Boolean | No | `true` | Whether to continue the most recent conversation in the directory (`-c` / `--continue`) when `conversation` is omitted. Set to `false` (and omit `conversation`) when starting a new session. |
-| `conversation` | String | No | `null` | Optional previous Claude Code session ID or name to pass via `--resume` (*Resume a conversation by session ID or name*). Takes precedence over `-c`/`--continue`. Omit when starting a new session. |
+| `timeout_seconds` | Integer | No | `1800` (or Agent config) | Optional hard wall-clock timeout limit in seconds. Inherits `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when omitted. |
+| `idle_timeout_seconds` | Integer | No | `180` | Optional inactivity timeout in seconds without any `stream-json` event before terminating a stalled Claude Code process. |
+| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--dangerously-skip-permissions`, `--verbose`, `--bare`). Do not include `-c`, `--continue`, `-r`, or `--resume` unless explicitly requested by the user. |
+| `continue_last_session` | Boolean | No | `false` | Whether to pass `-c`/`--continue` to continue the most recent external conversation in the directory. Defaults to `false` for strict project/session isolation; set `true` ONLY when explicitly requested. |
+| `conversation` | String | No | `null` | Optional previous Claude Code `session_id` from the current Emailclaw session to pass via `--resume` (*Resume a conversation by session ID or name*). Takes precedence over `-c`/`--continue`. |
+| `new_session` | Boolean | No | `false` | Set `true` to force a brand-new isolated Claude Code session even if the current Emailclaw session already has a cached `session_id`. |
 
-### Session Selection Rules
-1. **New session requested**: Do not pass `-c`, `--continue`, `-r`, or `--resume` (`continue_last_session=false`, omit `conversation`).
-2. **Continue with historical Claude Code session ID**: If conversation history contains a `session_id` returned by Claude Code, pass it via `conversation` (`--resume <ID>`).
-3. **Continue without historical session ID**: If no historical Claude Code session ID exists, use `continue_last_session=true` (adds `-c`, equivalent to `--continue`).
+### Session Isolation & Dual-Layer Timeout Rules
+1. **Strict isolation on first call**: On the first call in a new Emailclaw project or session without a cached/historical Claude Code `session_id`, neither `-c`, `--continue`, `-r`, nor `--resume` is passed, preventing cross-project context pollution and cold-cache token penalties.
+2. **Same-session continuation**: As soon as Claude Code emits its `system/init` NDJSON event containing `session_id`, the ID is cached per `projectId::sessionId` so subsequent turns (and retries after timeout) automatically pass `--resume <ID>`.
+3. **Explicit `-c` / `new_session`**: Pass `continue_last_session=true` only when explicitly resuming an external Claude Code session via `-c`; pass `new_session=true` to reset and start a fresh session.
+4. **Dual-layer timeout & graceful shutdown**: Every NDJSON line resets the `idle_timeout_seconds` watchdog while `timeout_seconds` bounds total wall-clock duration. On timeout, `process.destroy()` (`SIGTERM`) is sent first for a 5-second grace period before escalating to `destroyForcibly()` (`SIGKILL`), and any captured `session_id` (surfaced as `conversation_id`) + `last_stage_summary` are returned for seamless resumption.
 
 ---
 

@@ -679,9 +679,16 @@ public class CronJobListView implements ViewPane {
                                 : "120");
         CheckBox shareSessionCb = new CheckBox("Share session context");
         shareSessionCb.setSelected(
-                existing == null
-                        || existing.runtime() == null
-                        || existing.runtime().shareSession());
+                existing != null
+                        && existing.runtime() != null
+                        && Boolean.TRUE.equals(existing.runtime().shareSession()));
+        shareSessionCb.setTooltip(
+                new Tooltip(
+                        "Unchecked by default: each scheduled run starts a fresh isolated session"
+                                + " without loading prior chat history (durable preferences and"
+                                + " rules are loaded from MEMORY.md). Check only if you want runs"
+                                + " to share and accumulate conversation history in the target"
+                                + " session."));
         // ===== Form Layout =====
         TabPane tabPane = new TabPane();
         tabPane.setId("tab-pane-job");

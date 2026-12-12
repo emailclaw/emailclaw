@@ -18,10 +18,21 @@ import java.nio.file.Path;
  * <p>Enables clean abstraction for process spawning, test mocking, and cross-platform
  * process lifecycle management following the Pure DI pattern.
  */
+@FunctionalInterface
 public interface CodexProcessRunner {
 
     /**
-     * Executes the Codex CLI non-interactively via {@code codex exec [OPTIONS] [PROMPT]}.
+     * Executes the Codex CLI non-interactively according to the specified {@link
+     * CodexExecutionRequest}, supporting dual-layer timeouts (idle heartbeat and hard wall-clock
+     * limit) and incremental JSONL parsing.
+     *
+     * @param request Immutable execution request specification
+     * @return Execution result capturing status, output, and resumable thread metadata
+     */
+    CodexExecutionResult execute(CodexExecutionRequest request);
+
+    /**
+     * Backward-compatible overload using the default idle timeout and no live discovery callback.
      *
      * @param cliPath Executable path or binary name for Codex (defaults to 'codex')
      * @param prompt User prompt or instruction to execute
@@ -29,15 +40,15 @@ public interface CodexProcessRunner {
      * @param model Optional model name override (passed via {@code -m})
      * @param effort Optional reasoning effort override (passed via {@code -c
      *     model_reasoning_effort="<effort>"})
-     * @param sandbox Optional sandbox mode (passed via {@code -s}, e.g. 'read-only', 'workspace-write', 'danger-full-access')
-     * @param timeoutSeconds Maximum execution duration before timing out
+     * @param sandbox Optional sandbox mode (passed via {@code -s})
+     * @param timeoutSeconds Hard execution duration before timing out
      * @param extraArgs Additional command-line flags or arguments
      * @param continueLastSession Whether to resume the most recent recorded session (resume --last)
      * @param conversation Optional previous Codex session/thread ID to resume via {@code codex exec
      *     resume [OPTIONS] <SESSION_ID> [PROMPT]}
      * @return Execution result containing exit code, stdout, stderr, and status
      */
-    CodexExecutionResult execute(
+    default CodexExecutionResult execute(
             String cliPath,
             String prompt,
             Path workingDirectory,
@@ -47,7 +58,22 @@ public interface CodexProcessRunner {
             int timeoutSeconds,
             String extraArgs,
             boolean continueLastSession,
-            String conversation);
+            String conversation) {
+        return execute(
+                new CodexExecutionRequest(
+                        cliPath,
+                        prompt,
+                        workingDirectory,
+                        model,
+                        effort,
+                        sandbox,
+                        timeoutSeconds,
+                        DefaultCodexProcessRunner.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        extraArgs,
+                        continueLastSession,
+                        conversation,
+                        null));
+    }
 
     /**
      * Overload for backward compatibility without explicit reasoning effort or conversation ID.

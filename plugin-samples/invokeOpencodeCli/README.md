@@ -93,14 +93,18 @@ If you wish to customize the executable path or default timeout, you can edit Em
   "enabled": true,
   "pluginConfig": {
     "cli_path": "opencode",
-    "default_timeout": 300
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
+    "continue_last_session": false
   }
 }
 ```
 
 ### 4.3 Field Descriptions
 - `cli_path`: The command name or absolute path of the OpenCode CLI binary (default `"opencode"`).
-- `default_timeout`: Execution timeout in seconds (default `300`).
+- `default_timeout`: Hard wall-clock execution timeout ceiling in seconds (default `1800`; overridden dynamically by the active agent's `taskExecutionTimeoutSeconds` when available).
+- `default_idle_timeout`: Inactivity idle timeout in seconds with zero streaming NDJSON events before terminating a stalled process (default `180`).
+- `continue_last_session`: Whether to pass `--continue` globally by default (default `false` for strict project and session isolation).
 
 ---
 
@@ -108,12 +112,16 @@ If you wish to customize the executable path or default timeout, you can edit Em
 
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **Yes** | - | Task description or prompt sent to OpenCode CLI via `opencode run [message..]`. |
+| `prompt` | String | **Yes** | - | Task description or prompt sent to OpenCode CLI via `opencode run --format json [message..]`. |
 | `cli_path` | String | No | `opencode` | Path or binary name for the OpenCode CLI executable. |
 | `model` | String | No | `null` | Optional model override passed via `-m` (e.g. `openai/gpt-4o`, `anthropic/claude-3-5-sonnet`). |
-| `timeout_seconds` | Integer | No | `300` | Optional timeout limit in seconds. |
-| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--auto`). |
-| `continue_last_session` | Boolean | No | `true` | Whether to continue the last active session (`--continue`). Defaults to `true`. |
+| `effort` | String | No | `null` | Optional model variant / reasoning effort passed via `--variant` (e.g. `high`, `max`, `minimal`). |
+| `timeout_seconds` | Integer | No | `1800` | Optional hard wall-clock timeout ceiling in seconds (inherits `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()` when omitted). |
+| `idle_timeout_seconds` | Integer | No | `180` | Optional inactivity timeout in seconds without NDJSON stream activity events. |
+| `extra_args` | String | No | `null` | Additional CLI flags (e.g. `--auto`). Avoid `-c`/`--continue` unless explicitly continuing an external session. |
+| `continue_last_session` | Boolean | No | `false` | Whether to pass `--continue` to resume the globally most recent session. Defaults to `false` for strict session isolation. |
+| `conversation` | String | No | `null` | Explicit OpenCode `sessionID` passed via `--session <id>` (takes precedence over `--continue`; auto-populated per Emailclaw `(projectId, sessionId)` scope when omitted). |
+| `new_session` | Boolean | No | `false` | Set `true` to clear any cached `sessionID` for the current Emailclaw session and start a brand-new isolated session. |
 
 ---
 

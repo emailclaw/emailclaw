@@ -18,10 +18,21 @@ import java.nio.file.Path;
  * <p>Enables clean abstraction for process spawning, test mocking, and cross-platform
  * process lifecycle management following the Pure DI pattern.
  */
+@FunctionalInterface
 public interface ClaudeCodeProcessRunner {
 
     /**
-     * Executes the Claude Code CLI non-interactively via {@code claude -p [OPTIONS] [PROMPT]}.
+     * Executes the Claude Code CLI non-interactively according to the specified {@link
+     * ClaudeCodeExecutionRequest}, supporting dual-layer timeouts (idle heartbeat and hard
+     * wall-clock limit) and incremental {@code stream-json} parsing.
+     *
+     * @param request Immutable execution request specification
+     * @return Execution result capturing status, output, and resumable session metadata
+     */
+    ClaudeCodeExecutionResult execute(ClaudeCodeExecutionRequest request);
+
+    /**
+     * Backward-compatible overload using the default idle timeout and no live discovery callback.
      *
      * @param cliPath Executable path or binary name for Claude Code (defaults to 'claude')
      * @param prompt User prompt or instruction to execute
@@ -30,14 +41,14 @@ public interface ClaudeCodeProcessRunner {
      * @param effort Optional effort level for the current session (passed via {@code --effort}:
      *     low|medium|high|xhigh|max)
      * @param permissionMode Optional permission mode (passed via {@code --permission-mode})
-     * @param timeoutSeconds Maximum execution duration before timing out
+     * @param timeoutSeconds Hard execution duration before timing out
      * @param extraArgs Additional command-line flags or arguments
      * @param continueLastSession Whether to resume the most recent recorded session (-c / --continue)
      * @param conversation Optional previous Claude Code session ID or name to resume via {@code
      *     --resume}
      * @return Execution result containing exit code, stdout, stderr, and status
      */
-    ClaudeCodeExecutionResult execute(
+    default ClaudeCodeExecutionResult execute(
             String cliPath,
             String prompt,
             Path workingDirectory,
@@ -47,7 +58,22 @@ public interface ClaudeCodeProcessRunner {
             int timeoutSeconds,
             String extraArgs,
             boolean continueLastSession,
-            String conversation);
+            String conversation) {
+        return execute(
+                new ClaudeCodeExecutionRequest(
+                        cliPath,
+                        prompt,
+                        workingDirectory,
+                        model,
+                        effort,
+                        permissionMode,
+                        timeoutSeconds,
+                        DefaultClaudeCodeProcessRunner.DEFAULT_IDLE_TIMEOUT_SECONDS,
+                        extraArgs,
+                        continueLastSession,
+                        conversation,
+                        null));
+    }
 
     /**
      * Overload for backward compatibility without explicit effort level or conversation ID.

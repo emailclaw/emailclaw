@@ -13,12 +13,18 @@ package ai.emailclaw.emailclaw.plugin.tool.antigravity;
 /**
  * Immutable execution result representing the outcome of an Antigravity CLI process invocation.
  *
- * @param exitCode The process exit code (0 for success, non-zero for error, -1 for initialization failures or timeouts)
+ * @param exitCode The process exit code (0 for success, non-zero for error, -1 for initialization
+ *     failures or timeouts)
  * @param stdout Standard output text captured from the process
  * @param stderr Standard error text captured from the process
- * @param timedOut Whether the CLI process timed out and was forcibly terminated
- * @param success Whether the execution completed successfully with exit code 0
+ * @param timedOut Whether the CLI process timed out and was terminated
+ * @param success Whether the execution completed successfully
  * @param error Detailed error message if the execution failed, or null if successful
+ * @param timeoutReason Classification of timeout cause ({@link AntigravityTimeoutReason#NONE} when
+ *     not timed out)
+ * @param conversationId Captured Antigravity CLI conversation ID, if discovered
+ * @param lastStageSummary Human-readable summary of the last observed stream stage, if available
+ * @param streamSummary Full parsed stream summary, or {@code null} if unavailable
  */
 public record AntigravityExecutionResult(
         int exitCode,
@@ -26,4 +32,32 @@ public record AntigravityExecutionResult(
         String stderr,
         boolean timedOut,
         boolean success,
-        String error) {}
+        String error,
+        AntigravityTimeoutReason timeoutReason,
+        String conversationId,
+        String lastStageSummary,
+        AntigravityStreamSummary streamSummary) {
+
+    /**
+     * Backward-compatible constructor omitting stream-json diagnostic fields.
+     */
+    public AntigravityExecutionResult(
+            int exitCode,
+            String stdout,
+            String stderr,
+            boolean timedOut,
+            boolean success,
+            String error) {
+        this(
+                exitCode,
+                stdout,
+                stderr,
+                timedOut,
+                success,
+                error,
+                timedOut ? AntigravityTimeoutReason.HARD_TIMEOUT : AntigravityTimeoutReason.NONE,
+                null,
+                null,
+                null);
+    }
+}

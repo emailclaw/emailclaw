@@ -18,26 +18,53 @@ import java.nio.file.Path;
  * <p>Enables clean abstraction and dependency injection (Pure DI) so that process execution
  * strategies can be tested or swapped without modifying core tool logic.
  */
+@FunctionalInterface
 public interface OpencodeProcessRunner {
 
     /**
-     * Executes the OpenCode CLI process with the specified command arguments.
+     * Executes the OpenCode CLI process according to the structured {@link
+     * OpencodeExecutionRequest}.
+     *
+     * @param request Full immutable execution specification
+     * @return An immutable {@link OpencodeExecutionResult} capturing exit status, outputs, timeout
+     *     classification, discovered session ID, and stream summary
+     */
+    OpencodeExecutionResult execute(OpencodeExecutionRequest request);
+
+    /**
+     * Backward-compatible convenience overload mapping legacy positional arguments to {@link
+     * OpencodeExecutionRequest}.
      *
      * @param cliPath Path or binary name of the OpenCode CLI (default 'opencode')
-     * @param prompt The message to run with OpenCode CLI (passed as opencode run [message..])
+     * @param prompt The message to run with OpenCode CLI
      * @param workingDirectory The directory in which the process should execute
      * @param model Optional model override parameter passed via {@code -m}
-     * @param timeoutSeconds Execution timeout limit in seconds
+     * @param timeoutSeconds Execution hard timeout limit in seconds
      * @param extraArgs Optional additional CLI flags or arguments
      * @param continueLastSession Whether to continue the last active session (--continue)
-     * @return An immutable {@link OpencodeExecutionResult} capturing the execution status and output
+     * @return An immutable {@link OpencodeExecutionResult} capturing the execution status and
+     *     output
      */
-    OpencodeExecutionResult execute(
+    default OpencodeExecutionResult execute(
             String cliPath,
             String prompt,
             Path workingDirectory,
             String model,
             int timeoutSeconds,
             String extraArgs,
-            boolean continueLastSession);
+            boolean continueLastSession) {
+        return execute(
+                new OpencodeExecutionRequest(
+                        cliPath,
+                        prompt,
+                        workingDirectory,
+                        model,
+                        null,
+                        timeoutSeconds,
+                        0,
+                        extraArgs,
+                        continueLastSession,
+                        null,
+                        null));
+    }
 }

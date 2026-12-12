@@ -22,30 +22,56 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * Industrial-grade default implementation of {@link AntigravityProcessRunner}.
  *
- * <p>Spawns the Antigravity CLI binary via {@link ProcessBuilder} with {@code -p} (headless print mode),
- * concurrently capturing standard output and error streams in non-blocking threads to prevent pipe deadlock,
- * enforcing timeouts and graceful resource destruction.
+ * <p>Spawns the Antigravity CLI binary via {@link ProcessBuilder} with {@code -p} (headless print
+ * mode) and {@code --output-format stream-json}, concurrently capturing standard output and error
+ * streams in non-blocking threads, parsing NDJSON events incrementally for activity heartbeats
+ * and immediate {@code conversation_id} capture, enforcing dual-layer timeouts (idle inactivity +
+ * hard wall-clock limit), and performing graceful SIGTERM-then-SIGKILL process termination.
  */
 public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner {
 
     private static final Logger LOGGER =
             Logger.getLogger(DefaultAntigravityProcessRunner.class.getName());
 
+    public static final int DEFAULT_IDLE_TIMEOUT_SECONDS = 180;
+    public static final int DEFAULT_GRACEFUL_SHUTDOWN_SECONDS = 5;
+    private static final int MAX_CAPTURED_STDOUT_CHARS = 2 * 1024 * 1024;
+    private static final int MAX_CAPTURED_STDERR_CHARS = 512 * 1024;
+    private static final long WATCHDOG_SLICE_MILLIS = 250L;
+
     private final AntigravityPathResolver pathResolver;
+    private final int gracefulShutdownSeconds;
 
     public DefaultAntigravityProcessRunner() {
-        this(new DefaultAntigravityPathResolver());
+        this(new DefaultAntigravityPathResolver(), DEFAULT_GRACEFUL_SHUTDOWN_SECONDS);
     }
 
     public DefaultAntigravityProcessRunner(AntigravityPathResolver pathResolver) {
+        this(pathResolver, DEFAULT_GRACEFUL_SHUTDOWN_SECONDS);
+    }
+
+    /**
+     * Pure DI constructor configuring path resolution and graceful SIGTERM wait window.
+     *
+     * @param pathResolver Strategy for resolving the {@code agy} binary
+     * @param gracefulShutdownSeconds Seconds to wait after {@code process.destroy()} (SIGTERM)
+     *     before escalating to {@code process.destroyForcibly()} (SIGKILL)
+     */
+    public DefaultAntigravityProcessRunner(
+            AntigravityPathResolver pathResolver, int gracefulShutdownSeconds) {
         this.pathResolver =
                 pathResolver != null ? pathResolver : new DefaultAntigravityPathResolver();
+        this.gracefulShutdownSeconds =
+                gracefulShutdownSeconds > 0
+                        ? gracefulShutdownSeconds
+                        : DEFAULT_GRACEFUL_SHUTDOWN_SECONDS;
     }
 
     /**
@@ -62,9 +88,9 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
      *       start a brand-new session.</li>
      * </ol>
      *
-     * <p>Automatically appends {@code --output-format json} unless {@code --output-format} is
-     * already specified in {@code extraArgs}, so {@code agy} returns structured JSON including
-     * its {@code conversation_id}.
+     * <p>Automatically appends {@code --output-format stream-json} unless {@code --output-format}
+     * is already specified in {@code extraArgs}, so {@code agy} streams NDJSON events with live
+     * activity heartbeats and immediate {@code conversation_id} visibility.
      *
      * @param cliPath Path or binary name of the agy CLI
      * @param prompt The prompt to execute in print mode
@@ -147,7 +173,7 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
 
         if (!hasOutputFormat) {
             command.add("--output-format");
-            command.add("json");
+            command.add("stream-json");
         }
         if (dangerouslySkipPermissions && !hasSkipPerms) {
             command.add("--dangerously-skip-permissions");
@@ -215,98 +241,45 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
     }
 
     @Override
-    public AntigravityExecutionResult execute(
-            String cliPath,
-            String prompt,
-            Path workingDirectory,
-            String model,
-            int timeoutSeconds,
-            boolean dangerouslySkipPermissions,
-            String extraArgs) {
-        return execute(
-                cliPath,
-                prompt,
-                workingDirectory,
-                model,
-                null,
-                timeoutSeconds,
-                dangerouslySkipPermissions,
-                extraArgs,
-                true,
-                null);
-    }
+    public AntigravityExecutionResult execute(AntigravityExecutionRequest request) {
+        if (request == null) {
+            return new AntigravityExecutionResult(
+                    -1,
+                    "",
+                    "Execution request cannot be null.",
+                    false,
+                    false,
+                    "Execution request cannot be null.",
+                    AntigravityTimeoutReason.NONE,
+                    null,
+                    null,
+                    null);
+        }
 
-    @Override
-    public AntigravityExecutionResult execute(
-            String cliPath,
-            String prompt,
-            Path workingDirectory,
-            String model,
-            int timeoutSeconds,
-            boolean dangerouslySkipPermissions,
-            String extraArgs,
-            boolean continueLastSession) {
-        return execute(
-                cliPath,
-                prompt,
-                workingDirectory,
-                model,
-                null,
-                timeoutSeconds,
-                dangerouslySkipPermissions,
-                extraArgs,
-                continueLastSession,
-                null);
-    }
+        int effectiveHardTimeoutSeconds =
+                request.hardTimeoutSeconds() > 0
+                        ? request.hardTimeoutSeconds()
+                        : InvokeAntigravityCliTool.DEFAULT_TIMEOUT_SECONDS;
+        int requestedIdleSeconds =
+                request.idleTimeoutSeconds() > 0
+                        ? request.idleTimeoutSeconds()
+                        : DEFAULT_IDLE_TIMEOUT_SECONDS;
+        int effectiveIdleTimeoutSeconds =
+                Math.min(requestedIdleSeconds, effectiveHardTimeoutSeconds);
 
-    @Override
-    public AntigravityExecutionResult execute(
-            String cliPath,
-            String prompt,
-            Path workingDirectory,
-            String model,
-            int timeoutSeconds,
-            boolean dangerouslySkipPermissions,
-            String extraArgs,
-            boolean continueLastSession,
-            String conversation) {
-        return execute(
-                cliPath,
-                prompt,
-                workingDirectory,
-                model,
-                null,
-                timeoutSeconds,
-                dangerouslySkipPermissions,
-                extraArgs,
-                continueLastSession,
-                conversation);
-    }
-
-    @Override
-    public AntigravityExecutionResult execute(
-            String cliPath,
-            String prompt,
-            Path workingDirectory,
-            String model,
-            String effort,
-            int timeoutSeconds,
-            boolean dangerouslySkipPermissions,
-            String extraArgs,
-            boolean continueLastSession,
-            String conversation) {
         List<String> command =
                 buildCommand(
-                        cliPath,
-                        prompt,
-                        model,
-                        effort,
-                        dangerouslySkipPermissions,
-                        extraArgs,
-                        continueLastSession,
-                        conversation);
+                        request.cliPath(),
+                        request.prompt(),
+                        request.model(),
+                        request.effort(),
+                        request.dangerouslySkipPermissions(),
+                        request.extraArgs(),
+                        request.continueLastSession(),
+                        request.conversation());
 
         ProcessBuilder processBuilder = new ProcessBuilder(command);
+        Path workingDirectory = request.workingDirectory();
         if (workingDirectory != null) {
             File dirFile = workingDirectory.toFile();
             if (dirFile.exists() && dirFile.isDirectory()) {
@@ -326,16 +299,18 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
 
         LOGGER.log(
                 Level.INFO,
-                "Launching Antigravity CLI process: command={0}, workingDir={1}, timeout={2}s,"
-                        + " model={3}, effort={4}, continueLastSession={5}, conversation={6}",
+                "Launching Antigravity CLI process: command={0}, workingDir={1},"
+                        + " hardTimeout={2}s, idleTimeout={3}s, model={4}, effort={5},"
+                        + " continueLastSession={6}, conversation={7}",
                 new Object[] {
                     command,
                     workingDirectory,
-                    timeoutSeconds,
-                    model,
-                    effort,
-                    continueLastSession,
-                    conversation
+                    effectiveHardTimeoutSeconds,
+                    effectiveIdleTimeoutSeconds,
+                    request.model(),
+                    request.effort(),
+                    request.continueLastSession(),
+                    request.conversation()
                 });
 
         Process process;
@@ -349,11 +324,26 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
             LOGGER.log(
                     Level.SEVERE, "Failed to launch Antigravity CLI process: " + command.get(0), e);
             String diagnostic = buildLaunchFailureDiagnostic(command.get(0), e);
-            return new AntigravityExecutionResult(-1, "", diagnostic, false, false, diagnostic);
+            return new AntigravityExecutionResult(
+                    -1,
+                    "",
+                    diagnostic,
+                    false,
+                    false,
+                    diagnostic,
+                    AntigravityTimeoutReason.NONE,
+                    request.conversation(),
+                    null,
+                    null);
         }
 
         StringBuilder stdoutBuilder = new StringBuilder();
         StringBuilder stderrBuilder = new StringBuilder();
+        AntigravityStreamEventParser streamParser =
+                new AntigravityStreamEventParser(request.onConversationIdDiscovered());
+
+        long startNanos = System.nanoTime();
+        AtomicLong lastActivityNanos = new AtomicLong(startNanos);
 
         CompletableFuture<Void> stdoutFuture =
                 CompletableFuture.runAsync(
@@ -365,7 +355,10 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
                                                     StandardCharsets.UTF_8))) {
                                 String line;
                                 while ((line = reader.readLine()) != null) {
-                                    stdoutBuilder.append(line).append(System.lineSeparator());
+                                    appendBounded(stdoutBuilder, line, MAX_CAPTURED_STDOUT_CHARS);
+                                    if (streamParser.acceptLine(line)) {
+                                        lastActivityNanos.set(System.nanoTime());
+                                    }
                                 }
                             } catch (IOException e) {
                                 LOGGER.log(
@@ -385,7 +378,7 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
                                                     StandardCharsets.UTF_8))) {
                                 String line;
                                 while ((line = reader.readLine()) != null) {
-                                    stderrBuilder.append(line).append(System.lineSeparator());
+                                    appendBounded(stderrBuilder, line, MAX_CAPTURED_STDERR_CHARS);
                                 }
                             } catch (IOException e) {
                                 LOGGER.log(
@@ -395,73 +388,324 @@ public class DefaultAntigravityProcessRunner implements AntigravityProcessRunner
                             }
                         });
 
-        boolean completed;
+        long hardTimeoutNanos = TimeUnit.SECONDS.toNanos(effectiveHardTimeoutSeconds);
+        long idleTimeoutNanos = TimeUnit.SECONDS.toNanos(effectiveIdleTimeoutSeconds);
+        long hardDeadlineNanos = startNanos + hardTimeoutNanos;
+        long sliceNanos = TimeUnit.MILLISECONDS.toNanos(WATCHDOG_SLICE_MILLIS);
+
+        AntigravityTimeoutReason timeoutReason = AntigravityTimeoutReason.NONE;
         try {
-            completed = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            while (true) {
+                long now = System.nanoTime();
+                long hardRemaining = hardDeadlineNanos - now;
+                if (hardRemaining <= 0) {
+                    timeoutReason = AntigravityTimeoutReason.HARD_TIMEOUT;
+                    break;
+                }
+                long idleElapsed = now - lastActivityNanos.get();
+                long idleRemaining = idleTimeoutNanos - idleElapsed;
+                if (idleRemaining <= 0) {
+                    timeoutReason = AntigravityTimeoutReason.IDLE_TIMEOUT;
+                    break;
+                }
+                long waitNanos = Math.min(sliceNanos, Math.min(hardRemaining, idleRemaining));
+                if (process.waitFor(Math.max(1L, waitNanos), TimeUnit.NANOSECONDS)) {
+                    break;
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             LOGGER.log(Level.WARNING, "Antigravity CLI execution thread was interrupted", e);
-            process.destroyForcibly();
-            try {
-                process.descendants().forEach(ProcessHandle::destroyForcibly);
-            } catch (Exception ignored) {
-            }
-            stdoutFuture.cancel(true);
-            stderrFuture.cancel(true);
+            destroyForciblyWithDescendants(process);
+            awaitStreamsQuietly(stdoutFuture, stderrFuture, 1);
+            AntigravityStreamSummary summary = streamParser.snapshot();
+            String conversationId =
+                    summary.conversationId() != null
+                            ? summary.conversationId()
+                            : request.conversation();
             return new AntigravityExecutionResult(
                     -1,
-                    stdoutBuilder.toString(),
-                    stderrBuilder.toString(),
+                    snapshotBuffer(stdoutBuilder),
+                    snapshotBuffer(stderrBuilder),
                     false,
                     false,
-                    "Antigravity CLI execution was interrupted.");
+                    "Antigravity CLI execution was interrupted.",
+                    AntigravityTimeoutReason.NONE,
+                    conversationId,
+                    summary.lastStageSummary(),
+                    summary);
         }
 
-        if (!completed) {
+        if (timeoutReason != AntigravityTimeoutReason.NONE) {
+            long elapsedSeconds =
+                    Math.max(1L, TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - startNanos));
+            long idleSeconds =
+                    Math.max(
+                            1L,
+                            TimeUnit.NANOSECONDS.toSeconds(
+                                    System.nanoTime() - lastActivityNanos.get()));
+            AntigravityStreamSummary preKillSummary = streamParser.snapshot();
             LOGGER.log(
                     Level.WARNING,
-                    "Antigravity CLI execution exceeded timeout of {0} seconds, destroying process",
-                    timeoutSeconds);
-            process.destroyForcibly();
-            try {
-                process.descendants().forEach(ProcessHandle::destroyForcibly);
-            } catch (Exception ignored) {
-            }
-            stdoutFuture.cancel(true);
-            stderrFuture.cancel(true);
+                    "Antigravity CLI execution timed out: reason={0}, elapsed={1}s, idle={2}s,"
+                            + " hardLimit={3}s, idleLimit={4}s, conversationId={5},"
+                            + " lastStage={6}; initiating graceful SIGTERM ({7}s grace)",
+                    new Object[] {
+                        timeoutReason,
+                        elapsedSeconds,
+                        idleSeconds,
+                        effectiveHardTimeoutSeconds,
+                        effectiveIdleTimeoutSeconds,
+                        preKillSummary.conversationId(),
+                        preKillSummary.lastStageSummary(),
+                        gracefulShutdownSeconds
+                    });
+
+            terminateGracefully(process, gracefulShutdownSeconds);
+            awaitStreamsQuietly(stdoutFuture, stderrFuture, 2);
+
+            AntigravityStreamSummary summary = streamParser.snapshot();
+            String capturedConversationId =
+                    summary.conversationId() != null
+                            ? summary.conversationId()
+                            : request.conversation();
+            String timeoutMsg =
+                    buildTimeoutMessage(
+                            timeoutReason,
+                            effectiveHardTimeoutSeconds,
+                            effectiveIdleTimeoutSeconds,
+                            elapsedSeconds,
+                            idleSeconds,
+                            capturedConversationId,
+                            summary.lastStageSummary());
+
             return new AntigravityExecutionResult(
                     -1,
-                    stdoutBuilder.toString(),
-                    stderrBuilder.toString(),
+                    snapshotBuffer(stdoutBuilder),
+                    snapshotBuffer(stderrBuilder),
                     true,
                     false,
-                    "Antigravity CLI execution timed out after " + timeoutSeconds + " seconds.");
+                    timeoutMsg,
+                    timeoutReason,
+                    capturedConversationId,
+                    summary.lastStageSummary(),
+                    summary);
         }
 
-        try {
-            CompletableFuture.allOf(stdoutFuture, stderrFuture).get(5, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            LOGGER.log(Level.FINE, "Timeout or error awaiting stream completion", e);
-        }
+        awaitStreamsQuietly(stdoutFuture, stderrFuture, 5);
+        AntigravityStreamSummary summary = streamParser.snapshot();
 
         int exitCode = process.exitValue();
-        String stdout = stdoutBuilder.toString().trim();
-        String stderr = stderrBuilder.toString().trim();
-        boolean success = (exitCode == 0);
-        String errorMsg =
-                success
-                        ? null
-                        : (!stderr.isBlank()
-                                ? stderr
-                                : "Antigravity CLI exited with non-zero code " + exitCode);
+        String stdout = snapshotBuffer(stdoutBuilder).trim();
+        String stderr = snapshotBuffer(stderrBuilder).trim();
+        boolean streamReportedFailure =
+                summary.terminalStatus() != null
+                        && !summary.terminalStatus().isBlank()
+                        && !"SUCCESS".equalsIgnoreCase(summary.terminalStatus());
+        boolean success = (exitCode == 0) && !streamReportedFailure;
+
+        String errorMsg = null;
+        if (!success) {
+            if (summary.terminalError() != null && !summary.terminalError().isBlank()) {
+                errorMsg = summary.terminalError();
+            } else if (!stderr.isBlank()) {
+                errorMsg = stderr;
+            } else if (streamReportedFailure) {
+                errorMsg =
+                        "Antigravity CLI ended with status="
+                                + summary.terminalStatus()
+                                + " (exitCode="
+                                + exitCode
+                                + ")";
+            } else {
+                errorMsg = "Antigravity CLI exited with non-zero code " + exitCode;
+            }
+        }
+
+        String capturedConversationId =
+                summary.conversationId() != null
+                        ? summary.conversationId()
+                        : request.conversation();
 
         LOGGER.log(
                 Level.INFO,
-                "Antigravity CLI process completed: exitCode={0}, stdoutLength={1},"
-                        + " stderrLength={2}",
-                new Object[] {exitCode, stdout.length(), stderr.length()});
+                "Antigravity CLI process completed: exitCode={0}, success={1}, conversationId={2},"
+                        + " totalEvents={3}, toolCalls={4}, stdoutLength={5}, stderrLength={6}",
+                new Object[] {
+                    exitCode,
+                    success,
+                    capturedConversationId,
+                    summary.totalEvents(),
+                    summary.toolCallCount(),
+                    stdout.length(),
+                    stderr.length()
+                });
 
-        return new AntigravityExecutionResult(exitCode, stdout, stderr, false, success, errorMsg);
+        return new AntigravityExecutionResult(
+                exitCode,
+                stdout,
+                stderr,
+                false,
+                success,
+                errorMsg,
+                AntigravityTimeoutReason.NONE,
+                capturedConversationId,
+                summary.lastStageSummary(),
+                summary);
+    }
+
+    /**
+     * Legacy 7-arg execution entry point delegating to {@link #execute(AntigravityExecutionRequest)}
+     * with {@code continueLastSession=false} for strict session isolation.
+     */
+    @Override
+    public AntigravityExecutionResult execute(
+            String cliPath,
+            String prompt,
+            Path workingDirectory,
+            String model,
+            int timeoutSeconds,
+            boolean dangerouslySkipPermissions,
+            String extraArgs) {
+        return execute(
+                cliPath,
+                prompt,
+                workingDirectory,
+                model,
+                null,
+                timeoutSeconds,
+                dangerouslySkipPermissions,
+                extraArgs,
+                false,
+                null);
+    }
+
+    /**
+     * Terminates the process gracefully by sending SIGTERM ({@link Process#destroy()}) and waiting
+     * up to {@code graceSeconds} before escalating to {@link Process#destroyForcibly()} (SIGKILL)
+     * across the process tree.
+     */
+    private void terminateGracefully(Process process, int graceSeconds) {
+        if (process == null || !process.isAlive()) {
+            return;
+        }
+        try {
+            process.destroy();
+            boolean exited = process.waitFor(Math.max(1, graceSeconds), TimeUnit.SECONDS);
+            if (!exited && process.isAlive()) {
+                LOGGER.log(
+                        Level.WARNING,
+                        "Antigravity CLI process did not exit within {0}s after SIGTERM;"
+                                + " escalating to destroyForcibly (SIGKILL)",
+                        graceSeconds);
+                destroyForciblyWithDescendants(process);
+            } else {
+                // Ensure no orphaned child processes linger after parent SIGTERM exit
+                destroyStrayDescendants(process);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            destroyForciblyWithDescendants(process);
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Error during graceful termination of Antigravity CLI", e);
+            destroyForciblyWithDescendants(process);
+        }
+    }
+
+    private static void destroyForciblyWithDescendants(Process process) {
+        if (process == null) {
+            return;
+        }
+        try {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+        } catch (Exception ignored) {
+        }
+        try {
+            process.destroyForcibly();
+            process.waitFor(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void destroyStrayDescendants(Process process) {
+        try {
+            process.descendants()
+                    .filter(ProcessHandle::isAlive)
+                    .forEach(ProcessHandle::destroyForcibly);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void awaitStreamsQuietly(
+            CompletableFuture<Void> stdoutFuture,
+            CompletableFuture<Void> stderrFuture,
+            int waitSeconds) {
+        try {
+            CompletableFuture.allOf(stdoutFuture, stderrFuture)
+                    .get(Math.max(1, waitSeconds), TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Timeout or error awaiting stream completion", e);
+        } finally {
+            stdoutFuture.cancel(true);
+            stderrFuture.cancel(true);
+        }
+    }
+
+    private static void appendBounded(StringBuilder target, String line, int maxChars) {
+        synchronized (target) {
+            int addition = line.length() + System.lineSeparator().length();
+            if (addition >= maxChars) {
+                target.setLength(0);
+                target.append(line, Math.max(0, line.length() - maxChars), line.length());
+                return;
+            }
+            if (target.length() + addition > maxChars) {
+                int overflow = target.length() + addition - maxChars;
+                target.delete(0, overflow);
+            }
+            target.append(line).append(System.lineSeparator());
+        }
+    }
+
+    private static String snapshotBuffer(StringBuilder buffer) {
+        synchronized (buffer) {
+            return buffer.toString();
+        }
+    }
+
+    private static String buildTimeoutMessage(
+            AntigravityTimeoutReason reason,
+            int hardTimeoutSeconds,
+            int idleTimeoutSeconds,
+            long elapsedSeconds,
+            long idleSeconds,
+            String conversationId,
+            String lastStageSummary) {
+        StringBuilder msg = new StringBuilder();
+        if (reason == AntigravityTimeoutReason.IDLE_TIMEOUT) {
+            msg.append("Antigravity CLI idle timeout: no stream-json activity for ")
+                    .append(idleSeconds)
+                    .append("s (limit ")
+                    .append(idleTimeoutSeconds)
+                    .append("s, elapsed ")
+                    .append(elapsedSeconds)
+                    .append("s).");
+        } else {
+            msg.append("Antigravity CLI execution timed out after ")
+                    .append(hardTimeoutSeconds)
+                    .append(" seconds (wall-clock hard limit reached).");
+        }
+        if (lastStageSummary != null && !lastStageSummary.isBlank()) {
+            msg.append(" Last stage: ").append(lastStageSummary).append('.');
+        }
+        if (conversationId != null && !conversationId.isBlank()) {
+            msg.append(" Resume with conversation=\"").append(conversationId).append("\".");
+        }
+        return msg.toString();
     }
 
     /**

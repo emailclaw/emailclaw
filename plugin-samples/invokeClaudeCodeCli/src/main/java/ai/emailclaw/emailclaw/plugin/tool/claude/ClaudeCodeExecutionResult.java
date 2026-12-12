@@ -16,9 +16,14 @@ package ai.emailclaw.emailclaw.plugin.tool.claude;
  * @param exitCode Subprocess exit code (0 for success, -1 on timeout or spawn failure)
  * @param stdout Standard output captured from the CLI
  * @param stderr Standard error output captured from the CLI
- * @param timedOut Whether the process was forcibly killed due to exceeding the timeout
- * @param success Whether the execution completed cleanly with exit code 0
+ * @param timedOut Whether the process timed out and was terminated
+ * @param success Whether the execution completed cleanly without errors
  * @param error Descriptive error message if execution failed, or null on success
+ * @param timeoutReason Classification of timeout cause ({@link ClaudeCodeTimeoutReason#NONE} when
+ *     not timed out)
+ * @param conversationId Captured Claude Code CLI {@code session_id}, if discovered
+ * @param lastStageSummary Human-readable summary of the last observed stream stage, if available
+ * @param streamSummary Full parsed stream summary, or {@code null} if unavailable
  */
 public record ClaudeCodeExecutionResult(
         int exitCode,
@@ -26,4 +31,32 @@ public record ClaudeCodeExecutionResult(
         String stderr,
         boolean timedOut,
         boolean success,
-        String error) {}
+        String error,
+        ClaudeCodeTimeoutReason timeoutReason,
+        String conversationId,
+        String lastStageSummary,
+        ClaudeCodeStreamSummary streamSummary) {
+
+    /**
+     * Backward-compatible constructor omitting stream-json diagnostic fields.
+     */
+    public ClaudeCodeExecutionResult(
+            int exitCode,
+            String stdout,
+            String stderr,
+            boolean timedOut,
+            boolean success,
+            String error) {
+        this(
+                exitCode,
+                stdout,
+                stderr,
+                timedOut,
+                success,
+                error,
+                timedOut ? ClaudeCodeTimeoutReason.HARD_TIMEOUT : ClaudeCodeTimeoutReason.NONE,
+                null,
+                null,
+                null);
+    }
+}

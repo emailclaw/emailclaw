@@ -2,7 +2,7 @@
 name: cron
 description: 仅在需要未来定时执行或周期执行任务时，使用本 skill。定时任务通过 UI 或直接编辑 cron-jobs.json 管理，当前不支持命令行操作。
 metadata:
-  builtin_skill_version: "1.4"
+  builtin_skill_version: "1.5"
   emailclaw:
     emoji: "⏰"
 ---
@@ -84,7 +84,7 @@ metadata:
       "runtime": {
         "maxConcurrency": 1,
         "timeoutSeconds": 120,
-        "shareSession": true
+        "shareSession": false
       }
     }
   ]
@@ -98,6 +98,7 @@ metadata:
 - `timezone`：**非必填**。省略时系统按当前系统时区解析（即 `global-config.json` 的
   `timeZone` 字段）；如需指定，必须使用 IANA 时区 ID，
   如 `Asia/Shanghai`、`America/New_York`、`UTC`。
+- `runtime.shareSession`：**非必填**（默认为 `false`）。每次定时执行均使用独立新会话，不再背负历史聊天上下文（持久化规则与用户偏好由 `MEMORY.md` 维护）；仅当明确希望复用并累积目标会话历史时才设为 `true`。
 
 ### 修改步骤（支持热加载）
 

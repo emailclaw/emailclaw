@@ -96,8 +96,9 @@ claude -c -p --output-format json "使用 Claude Code 重构项目认证鉴权�
   "enabled": true,
   "pluginConfig": {
     "cli_path": "claude",
-    "default_timeout": 300,
-    "continue_last_session": true,
+    "default_timeout": 1800,
+    "default_idle_timeout": 180,
+    "continue_last_session": false,
     "permission_mode": "bypassPermissions"
   }
 }
@@ -105,8 +106,9 @@ claude -c -p --output-format json "使用 Claude Code 重构项目认证鉴权�
 
 ### 4.3 字段说明
 - `cli_path`：Claude Code CLI 可执行文件命令或路径（默认 `"claude"`；若未配置环境变量可填写绝对路径如 `"/usr/local/bin/claude"`）。
-- `default_timeout`：默认超时上限（单位：秒，默认 `300`）。
-- `continue_last_session`：是否默认继续上一次会话（`-c` / `--continue`，默认 `true`）。
+- `default_timeout`：默认硬超时上限（单位：秒，默认 `1800`，在 Emailclaw 会话内运行时自动继承 `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()`）。
+- `default_idle_timeout`：默认无活动空闲超时（单位：秒，默认 `180`，连续未收到任何 `stream-json` 事件达到该时长即判定卡死）。
+- `continue_last_session`：是否默认继续外部最近一次会话（`-c` / `--continue`，默认 `false` 以确保严格隔离）。
 - `permission_mode`：默认权限模式（如 `"bypassPermissions"`, `"auto"`, `"plan"` 等）。
 
 ---
@@ -115,20 +117,23 @@ claude -c -p --output-format json "使用 Claude Code 重构项目认证鉴权�
 
 | 参数名 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `prompt` | String | **是** | - | 发送给 Claude Code CLI 的任务 Prompt（通过 `claude -p --output-format json [OPTIONS] [PROMPT]` 传递，自动返回含 `session_id` 的结构化 JSON）。 |
+| `prompt` | String | **是** | - | 发送给 Claude Code CLI 的任务 Prompt（通过 `claude -p --output-format stream-json --verbose [OPTIONS] [PROMPT]` 传递，流式返回含 `session_id` 的 NDJSON 事件）。 |
 | `cli_path` | String | 否 | `claude` | 指定 Claude Code CLI 可执行路径。 |
 | `model` | String | 否 | `null` | 可选的当前会话模型覆盖（通过 `--model` 传递，如 `sonnet`、`opus`、`haiku`、`fable` 或完整模型名），为空时使用 Claude Code 默认模型。 |
 | `effort` | String | 否 | `null` | 可选的当前会话推理强度（通过 `--effort` 传递，可选值：`low`、`medium`、`high`、`xhigh`、`max`），为空时使用 Claude Code 默认强度。 |
 | `permission_mode` | String | 否 | `null` | 指定权限模式（通过 `--permission-mode` 传递，如 `bypassPermissions`、`auto`、`plan`、`acceptEdits`、`dontAsk`、`manual`）。 |
-| `timeout_seconds` | Integer | 否 | `300` | 单次执行超时时间（秒）。 |
-| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--dangerously-skip-permissions`、`--verbose`、`--bare` 等）。新开 session 时请勿包含 `-c`、`--continue`、`-r` 或 `--resume`。 |
-| `continue_last_session` | Boolean | 否 | `true` | 当未提供 `conversation` 时，是否继续当前目录下最近一次会话（`-c` / `--continue`）。新开 session 时请设为 `false` 且省略 `conversation`。 |
-| `conversation` | String | 否 | `null` | 可选的历史 Claude Code 会话 ID 或名称，映射为 `--resume <ID>`（Resume a conversation by session ID or name），优先级高于 `-c`/`--continue`；新开 session 时省略。 |
+| `timeout_seconds` | Integer | 否 | `1800`（或继承 Agent 配置） | 单次执行总硬超时上限（秒）。未显式传入时自动继承 `AgentConfiguration.effectiveTaskExecutionTimeoutSeconds()`。 |
+| `idle_timeout_seconds` | Integer | 否 | `180` | 无任何 `stream-json` 事件活动的空闲超时上限（秒）。 |
+| `extra_args` | String | 否 | `null` | 附加 CLI 参数（如 `--dangerously-skip-permissions`、`--verbose`、`--bare` 等）。除非用户明确要求，请勿包含 `-c`、`--continue`、`-r` 或 `--resume`。 |
+| `continue_last_session` | Boolean | 否 | `false` | 是否传递 `-c`/`--continue` 续接当前目录下最近一次外部会话。默认为 `false` 以确保严格的项目/会话隔离；仅当用户明确要求 `-c` 时设为 `true`。 |
+| `conversation` | String | 否 | `null` | 可选的当前 Emailclaw 会话历史 Claude Code `session_id`，映射为 `--resume <ID>`（Resume a conversation by session ID or name），优先级高于 `-c`/`--continue`。 |
+| `new_session` | Boolean | 否 | `false` | 设为 `true` 时强制开启全新隔离的 Claude Code 会话，即使当前 Emailclaw 会话已有缓存的 `session_id`。 |
 
-### 会话（Session）传递规则
-1. **用户要求新开 session**：不传递 `-c`、`--continue`、`-r`、`--resume`（设置 `continue_last_session=false` 且省略 `conversation`）。
-2. **用户未要求新开 session 且历史中存在 Claude Code 传递的 `session_id`**：通过 `conversation` 传递 `--resume <ID>` 恢复指定会话。
-3. **用户未要求新开 session 且历史中无 session ID**：保持 `continue_last_session=true`，附加 `-c`（等效于 `--continue`）。
+### 会话隔离与双层超时规则
+1. **新项目/新会话严格隔离**：当 Emailclaw 新项目或新会话首次调用 `invokeClaudeCodeCli` 且无历史 `session_id` 时，默认不传递 `-c`、`--continue`、`-r` 或 `--resume`，彻底避免跨项目上下文污染与冷缓存 token 惩罚。
+2. **同会话自动续接与即时缓存**：在收到 `system/init` 含 `session_id` 的流事件时即刻按 `projectId::sessionId` 缓存，同一会话后续调用或超时重试均自动通过 `--resume <ID>` 续接。
+3. **显式 `-c` 与 `new_session`**：仅当用户明确要求续接外部会话时才将 `continue_last_session` 设为 `true`（传入 `-c`）；设置 `new_session=true` 可显式重置并新开会话。
+4. **双层超时与优雅退出**：任意 `stream-json` 事件均会刷新 `idle_timeout_seconds` 心跳窗口，同时受 `timeout_seconds` 总硬超时保护。超时发生时先发 `process.destroy()`（`SIGTERM`）宽限 5 秒后再兜底 `destroyForcibly()`（`SIGKILL`），并一并返回已捕获的 `conversation_id`（`session_id`）与最后阶段摘要（`last_stage_summary`）。
 
 ---
 
