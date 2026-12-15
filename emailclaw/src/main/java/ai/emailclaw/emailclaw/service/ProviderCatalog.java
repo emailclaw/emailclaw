@@ -448,14 +448,14 @@ public final class ProviderCatalog {
 
     private static void addKiloModels(ProviderInfo p) {
         // addFreeModel(p, "kilo-auto/free", "Kilo Auto (Free Router)");
-        addFreeModel(p, "baidu/ernie-5.5-flash-preview:free", "baidu ernie 5.5 flash");
-        addFreeModel(p, "nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (free)");
-        addFreeModel(
-                p, "nvidia/nemotron-3.5-super-vl:free", "NVIDIA: Nemotron 3.5 Super VL (free)");
+        // addFreeModel(p, "baidu/ernie-5.5-flash-preview:free", "baidu ernie 5.5 flash");
+        // addFreeModel(p, "z-ai/glm-5.3:free", "z-ai/glm-5.3:free");
         // addFreeModel(p, "stepfun/step-5-preview-free", "StepFun: Step 5 Preview (free)");
         // addFreeModel(p, "stepfun/step-3.7-flash:free", "Step 3.7 Flash");
         // addFreeModel(p, "qwen/qwen3.8-27b:free", "Qwen: Qwen3.8 27B (free)");
         // addFreeModel(p, "z-ai/glm-5.2:free", "Z.ai: GLM 5.2 (free)");
+        addFreeModel(p, "nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (free)");
+        addFreeModel(p, "nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (free)");
         addFreeModel(p, "poolside/laguna-xs-2.1:free", "Poolside: Laguna XS 2.1 (free)");
         addFreeModel(p, "poolside/laguna-s-2.1:free", "Poolside: Laguna S 2.1 (free)");
     }

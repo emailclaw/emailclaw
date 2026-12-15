@@ -23,8 +23,10 @@ import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.TokenUsageRecord;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoAutoSync;
+import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.service.skill.ExperienceReflectionService;
+import ai.emailclaw.emailclaw.service.state.CachingAgentStateStore;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.sqlite.Fts5SearchService;
 import io.agentscope.core.agent.AgentRun;
@@ -41,7 +43,9 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.VideoBlock;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.BusEntry;
 import io.agentscope.harness.agent.bus.MessageBus;
@@ -55,6 +59,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -62,6 +67,14 @@ import java.util.logging.Logger;
 public class MessagePipeline {
 
     private static final Logger LOGGER = Logger.getLogger(MessagePipeline.class.getName());
+
+    /**
+     * Route key controlling whether prior conversation history of the session is included in
+     * reasoning. Absent defaults to {@code true}.
+     */
+    public static final String ROUTE_KEY_INCLUDE_CHAT_HISTORY = "includeChatHistory";
+
+    private static final String AGENT_STATE_KEY = "agent_state";
 
     /**
      * Title generation instruction embedded at the end of the first user message. Moving it to sysPrompt causes LLM to stop outputting [TITLE: xxx].
@@ -256,6 +269,11 @@ public class MessagePipeline {
                             ? ChannelIds.CONSOLE
                             : sessionInfo.getChannel();
             AgentStateStore sessionStore = repository.agentStateStore();
+            boolean includeChatHistory = resolveIncludeChatHistory(route);
+            AgentStateStore activeStateStore =
+                    includeChatHistory
+                            ? sessionStore
+                            : new CachingAgentStateStore(new InMemoryAgentStateStore());
             // Append title generation instructions to the first message, asking the LLM to output
             // [TITLE: xxx] at the end of the main reply
             // Note: The instruction text will be persisted by AgentScope along with the user
@@ -266,9 +284,26 @@ public class MessagePipeline {
             if (prompt != null && firstUserMessage && config.isAutoGenerateSessionTitle()) {
                 effectivePrompt = prompt + EMBEDDED_TITLE_INSTRUCTION;
             }
+            if (!includeChatHistory) {
+                LOGGER.log(
+                        Level.INFO,
+                        "Stateless inference mode enabled (includeChatHistory=false): agent={0},"
+                                + " session={1}",
+                        new Object[] {agent.getId(), sessionInfo.getId()});
+            }
             HarnessAgent reactAgent =
-                    agentRuntimeDispatcher.buildAgent(
-                            agent, provider, modelId, config, channel, sessionInfo.getId());
+                    includeChatHistory
+                            ? agentRuntimeDispatcher.buildAgent(
+                                    agent, provider, modelId, config, channel, sessionInfo.getId())
+                            : agentRuntimeDispatcher.buildAgent(
+                                    agent,
+                                    provider,
+                                    modelId,
+                                    config,
+                                    channel,
+                                    sessionInfo.getId(),
+                                    activeStateStore,
+                                    true);
             // 2. Wrap the message currently sent by the user into a Msg object
             Msg userMsg =
                     (prompt != null || (attachmentPaths != null && !attachmentPaths.isEmpty()))
@@ -301,11 +336,21 @@ public class MessagePipeline {
             agentService.markTaskStarted(agent.getId());
             chatService.markSessionRunning(sessionInfo.getId());
             started = true;
+            String runtimeUserId =
+                    sessionInfo != null && sessionInfo.getUserId() != null
+                            ? sessionInfo.getUserId()
+                            : "";
+            String runtimeSessionId =
+                    sessionInfo != null && sessionInfo.getId() != null
+                            ? sessionInfo.getId()
+                            : "default";
             try {
                 int attempts = 0;
                 int maxRetries = agent.getMaxRetries();
                 boolean success = false;
                 boolean usingFallback = false;
+                ProviderInfo activeProvider = provider;
+                String activeModelId = modelId;
 
                 while (attempts <= maxRetries && !success) {
                     try {
@@ -317,15 +362,12 @@ public class MessagePipeline {
                         DeliveryMode deliveryMode = resolveDeliveryMode(route);
                         RuntimeContext.Builder rcBuilder =
                                 RuntimeContext.builder()
-                                        .userId(
-                                                sessionInfo != null
-                                                                && sessionInfo.getUserId() != null
-                                                        ? sessionInfo.getUserId()
-                                                        : "")
-                                        .sessionId(
-                                                sessionInfo != null && sessionInfo.getId() != null
-                                                        ? sessionInfo.getId()
-                                                        : "default");
+                                        .userId(runtimeUserId)
+                                        .sessionId(runtimeSessionId);
+                        if (!includeChatHistory) {
+                            rcBuilder.put(
+                                    PlanToHintMiddleware.CONTEXT_KEY_INCLUDE_CHAT_HISTORY, false);
+                        }
                         if (toolRuntimeContext != null
                                 && toolRuntimeContext.activeProject != null) {
                             rcBuilder.put("projectId", toolRuntimeContext.activeProject.getId());
@@ -403,6 +445,30 @@ public class MessagePipeline {
                             } catch (InterruptedException ie) {
                                 Thread.currentThread().interrupt();
                             }
+                            if (!includeChatHistory) {
+                                if (reactAgent != null) {
+                                    try {
+                                        reactAgent.close();
+                                    } catch (Exception closeErr) {
+                                        LOGGER.log(
+                                                Level.WARNING,
+                                                "reactAgent.close() before retry failed",
+                                                closeErr);
+                                    }
+                                }
+                                activeStateStore =
+                                        new CachingAgentStateStore(new InMemoryAgentStateStore());
+                                reactAgent =
+                                        agentRuntimeDispatcher.buildAgent(
+                                                agent,
+                                                activeProvider,
+                                                activeModelId,
+                                                config,
+                                                channel,
+                                                sessionInfo.getId(),
+                                                activeStateStore,
+                                                true);
+                            }
                         } else if (!usingFallback
                                 && agent.getFallbackModelId() != null
                                 && !agent.getFallbackModelId().isBlank()) {
@@ -427,15 +493,40 @@ public class MessagePipeline {
                                                                                     .getFallbackProviderId()))
                                             .findFirst()
                                             .orElse(provider);
-
+                            activeProvider = fallbackProvider;
+                            activeModelId = agent.getFallbackModelId();
+                            if (reactAgent != null) {
+                                try {
+                                    reactAgent.close();
+                                } catch (Exception closeErr) {
+                                    LOGGER.log(
+                                            Level.WARNING,
+                                            "reactAgent.close() before fallback failed",
+                                            closeErr);
+                                }
+                            }
+                            if (!includeChatHistory) {
+                                activeStateStore =
+                                        new CachingAgentStateStore(new InMemoryAgentStateStore());
+                            }
                             reactAgent =
-                                    agentRuntimeDispatcher.buildAgent(
-                                            agent,
-                                            fallbackProvider,
-                                            agent.getFallbackModelId(),
-                                            config,
-                                            channel,
-                                            sessionInfo.getId());
+                                    includeChatHistory
+                                            ? agentRuntimeDispatcher.buildAgent(
+                                                    agent,
+                                                    fallbackProvider,
+                                                    agent.getFallbackModelId(),
+                                                    config,
+                                                    channel,
+                                                    sessionInfo.getId())
+                                            : agentRuntimeDispatcher.buildAgent(
+                                                    agent,
+                                                    fallbackProvider,
+                                                    agent.getFallbackModelId(),
+                                                    config,
+                                                    channel,
+                                                    sessionInfo.getId(),
+                                                    activeStateStore,
+                                                    true);
 
                             eventHandler =
                                     new StreamingEventHandler(
@@ -518,6 +609,28 @@ public class MessagePipeline {
                     chatService.appendHistoryMsg(agent.getId(), sessionInfo.getId(), errorUserMsg);
                 }
                 chatService.appendHistoryMsg(agent.getId(), sessionInfo.getId(), completedMsg);
+            } else if (!includeChatHistory) {
+                Optional<AgentState> ephemeralState =
+                        activeStateStore.get(
+                                runtimeUserId, runtimeSessionId, AGENT_STATE_KEY, AgentState.class);
+                if (ephemeralState.isEmpty()) {
+                    ephemeralState =
+                            activeStateStore.get(
+                                    null, runtimeSessionId, AGENT_STATE_KEY, AgentState.class);
+                }
+                List<Msg> turnMsgs = ephemeralState.map(AgentState::getContext).orElse(List.of());
+                if (!turnMsgs.isEmpty()) {
+                    chatSessionRepository.appendHistoryMsgs(
+                            agent.getId(), sessionInfo.getId(), turnMsgs);
+                } else {
+                    List<Msg> fallbackMsgs = new ArrayList<>();
+                    if (userMsg != null) {
+                        fallbackMsgs.add(userMsg);
+                    }
+                    fallbackMsgs.add(completedMsg);
+                    chatSessionRepository.appendHistoryMsgs(
+                            agent.getId(), sessionInfo.getId(), fallbackMsgs);
+                }
             }
             recordUsage(
                     agent.getId(),
@@ -531,7 +644,7 @@ public class MessagePipeline {
             if (!hasError) {
                 PostStreamHandler postHandler =
                         new PostStreamHandler(
-                                sessionStore,
+                                activeStateStore,
                                 sessionInfo,
                                 agent.getId(),
                                 memoAutoSync,
@@ -969,6 +1082,20 @@ public class MessagePipeline {
         }
 
         return text;
+    }
+
+    private boolean resolveIncludeChatHistory(Map<String, Object> route) {
+        if (route == null || route.isEmpty()) {
+            return true;
+        }
+        Object flag = route.get(ROUTE_KEY_INCLUDE_CHAT_HISTORY);
+        if (flag instanceof Boolean b) {
+            return b;
+        }
+        if (flag instanceof String s) {
+            return !"false".equalsIgnoreCase(s.trim());
+        }
+        return true;
     }
 
     private DeliveryMode resolveDeliveryMode(Map<String, Object> route) {

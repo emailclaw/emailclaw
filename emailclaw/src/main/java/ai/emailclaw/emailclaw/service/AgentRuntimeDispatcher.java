@@ -35,6 +35,7 @@ import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
+import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
@@ -202,6 +203,34 @@ public class AgentRuntimeDispatcher {
             AgentConfiguration config, //            boolean isEmailclaw,
             String channel,
             String sessionId) {
+        return buildAgent(agent, provider, modelId, config, channel, sessionId, null, false);
+    }
+
+    /**
+     * Build a ReAct agent based on the configuration with optional ephemeral state isolation.
+     *
+     * @param agent                        Agent basic information
+     * @param provider                     Model provider configuration
+     * @param modelId                      LLM ID
+     * @param config                       Agent running configuration
+     * @param channel                      Channel identifier
+     * @param sessionId                    Session ID
+     * @param stateStoreOverride           Optional per-turn {@link AgentStateStore} override
+     *                                     (when non-null, replaces the persistent store during
+     *                                     reasoning)
+     * @param refreshFrozenMemorySnapshot  Whether to invalidate and reload the frozen long-term
+     *                                     memory snapshot before building the system prompt
+     * @return The built {@link HarnessAgent} instance
+     */
+    public HarnessAgent buildAgent(
+            AgentInfo agent,
+            ProviderInfo provider,
+            String modelId,
+            AgentConfiguration config,
+            String channel,
+            String sessionId,
+            AgentStateStore stateStoreOverride,
+            boolean refreshFrozenMemorySnapshot) {
         LOGGER.log(
                 Level.FINE,
                 "Building HarnessAgent: provider={0}, model={1}",
@@ -308,6 +337,11 @@ public class AgentRuntimeDispatcher {
 
         Toolkit toolkit = toolService.buildToolkit(toolRuntimeContext);
         if (toolRuntimeContext != null && toolRuntimeContext.getCuratedMemoryStore() != null) {
+            if (refreshFrozenMemorySnapshot) {
+                toolRuntimeContext
+                        .getCuratedMemoryStore()
+                        .invalidateSessionSnapshot(sessionId, agent.getId());
+            }
             CuratedMemoryStore.FrozenMemorySnapshot frozen =
                     toolRuntimeContext
                             .getCuratedMemoryStore()
@@ -522,6 +556,8 @@ public class AgentRuntimeDispatcher {
                 new EmailclawSkillVisibilityFilter(
                         agent.getId(), channel, skillService, agentWorkspace);
 
+        AgentStateStore effectiveStateStore =
+                stateStoreOverride != null ? stateStoreOverride : repository.agentStateStore();
         HarnessAgent.Builder builder =
                 HarnessAgent.builder()
                         .name(configuredName)
@@ -530,7 +566,7 @@ public class AgentRuntimeDispatcher {
                         .model(model)
                         .toolkit(toolkit)
                         .toolExecutionConfig(toolExecConfig)
-                        .stateStore(repository.agentStateStore())
+                        .stateStore(effectiveStateStore)
                         .workspace(agentWorkspace)
                         .filesystem(filesystemSpec)
                         .artifactDeliveryTarget(artifactDeliveryTarget)

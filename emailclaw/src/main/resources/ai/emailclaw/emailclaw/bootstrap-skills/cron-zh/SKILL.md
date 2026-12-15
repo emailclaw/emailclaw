@@ -84,7 +84,8 @@ metadata:
       "runtime": {
         "maxConcurrency": 1,
         "timeoutSeconds": 120,
-        "shareSession": false
+        "alwaysNewSession": false,
+        "includeChatHistory": false
       }
     }
   ]
@@ -98,7 +99,8 @@ metadata:
 - `timezone`：**非必填**。省略时系统按当前系统时区解析（即 `global-config.json` 的
   `timeZone` 字段）；如需指定，必须使用 IANA 时区 ID，
   如 `Asia/Shanghai`、`America/New_York`、`UTC`。
-- `runtime.shareSession`：**非必填**（默认为 `false`）。每次定时执行均使用独立新会话，不再背负历史聊天上下文（持久化规则与用户偏好由 `MEMORY.md` 维护）；仅当明确希望复用并累积目标会话历史时才设为 `true`。
+- `runtime.alwaysNewSession`：**非必填**（默认为 `false`）。为 `false` 时，每次定时执行复用同一个目标会话，所有执行记录聚合在该会话中；设为 `true` 则每次执行都新开一个独立会话。
+- `runtime.includeChatHistory`：**非必填**（默认为 `false`，仅在 `alwaysNewSession` 为 `false` 时生效）。为 `false` 时，本次推理不带入目标会话的历史对话消息（但仍会加载 `MEMORY.md` 等长期记忆，并将本轮执行结果归档保存到该会话）；仅当明确希望推理携带该会话过往对话时才设为 `true`。
 
 ### 修改步骤（支持热加载）
 

@@ -677,18 +677,33 @@ public class CronJobListView implements ViewPane {
                         existing != null && existing.runtime() != null
                                 ? String.valueOf(existing.runtime().timeoutSeconds())
                                 : "120");
-        CheckBox shareSessionCb = new CheckBox("Share session context");
-        shareSessionCb.setSelected(
+        CheckBox alwaysNewSessionCb = new CheckBox("Always start a new session");
+        alwaysNewSessionCb.setId("cb-always-new-session");
+        boolean initialAlwaysNew =
                 existing != null
                         && existing.runtime() != null
-                        && Boolean.TRUE.equals(existing.runtime().shareSession()));
-        shareSessionCb.setTooltip(
+                        && existing.runtime().effectiveAlwaysNewSession();
+        alwaysNewSessionCb.setSelected(initialAlwaysNew);
+        alwaysNewSessionCb.setTooltip(
                 new Tooltip(
-                        "Unchecked by default: each scheduled run starts a fresh isolated session"
-                                + " without loading prior chat history (durable preferences and"
-                                + " rules are loaded from MEMORY.md). Check only if you want runs"
-                                + " to share and accumulate conversation history in the target"
-                                + " session."));
+                        "Unchecked by default: scheduled executions reuse the target session so all"
+                                + " runs stay grouped in one session. Check to create a brand-new"
+                                + " isolated session on every run."));
+
+        CheckBox includeChatHistoryCb = new CheckBox("Include chat history in reasoning");
+        includeChatHistoryCb.setId("cb-include-chat-history");
+        boolean initialIncludeHistory =
+                !initialAlwaysNew
+                        && existing != null
+                        && existing.runtime() != null
+                        && existing.runtime().effectiveIncludeChatHistory();
+        includeChatHistoryCb.setSelected(initialIncludeHistory);
+        includeChatHistoryCb.setTooltip(
+                new Tooltip(
+                        "Unchecked by default: reasoning runs without prior conversation messages"
+                                + " from the target session while still loading durable long-term"
+                                + " memory (MEMORY.md) and archiving this run to the session. Check"
+                                + " only if each run needs prior conversation turns."));
         // ===== Form Layout =====
         TabPane tabPane = new TabPane();
         tabPane.setId("tab-pane-job");
@@ -772,7 +787,25 @@ public class CronJobListView implements ViewPane {
         int r4 = 0;
         rtGrid.addRow(r4++, new Label("Max Concurrency"), concurrencyField);
         rtGrid.addRow(r4++, new Label("Timeout (seconds)"), timeoutField);
-        rtGrid.addRow(r4++, new Label("Session Strategy"), shareSessionCb);
+        Label alwaysNewSessionLbl = new Label("Session Strategy");
+        Label includeChatHistoryLbl = new Label("Chat History");
+        rtGrid.addRow(r4++, alwaysNewSessionLbl, alwaysNewSessionCb);
+        rtGrid.addRow(r4++, includeChatHistoryLbl, includeChatHistoryCb);
+        Runnable syncHistoryVisibility =
+                () -> {
+                    boolean showHistory = !alwaysNewSessionCb.isSelected();
+                    includeChatHistoryLbl.setVisible(showHistory);
+                    includeChatHistoryLbl.setManaged(showHistory);
+                    includeChatHistoryCb.setVisible(showHistory);
+                    includeChatHistoryCb.setManaged(showHistory);
+                    if (!showHistory) {
+                        includeChatHistoryCb.setSelected(false);
+                    }
+                };
+        alwaysNewSessionCb
+                .selectedProperty()
+                .addListener((obs, oldV, newV) -> syncHistoryVisibility.run());
+        syncHistoryVisibility.run();
         Tab rtTab = new Tab("Runtime", new ScrollPane(rtGrid));
         rtTab.setClosable(false);
         tabPane.getTabs().addAll(basicTab, taskTab, dispatchTab, rtTab);
@@ -901,6 +934,9 @@ public class CronJobListView implements ViewPane {
                                             ? modeBox.getValue()
                                             : DeliveryMode.FINAL,
                                     Collections.emptyMap());
+                    boolean alwaysNewSession = alwaysNewSessionCb.isSelected();
+                    boolean includeChatHistory =
+                            !alwaysNewSession && includeChatHistoryCb.isSelected();
                     JobRuntimeSpec runtime =
                             new JobRuntimeSpec(
                                     parseInt(concurrencyField.getText(), 1),
@@ -910,7 +946,8 @@ public class CronJobListView implements ViewPane {
                                     existing != null && existing.runtime() != null
                                             ? existing.runtime().misfireGraceSeconds()
                                             : 60,
-                                    shareSessionCb.isSelected());
+                                    alwaysNewSession,
+                                    includeChatHistory);
                     Boolean saveInbox = inboxCb.isSelected();
                     Integer countdownVal = -1;
                     if (countdownCb.isSelected()) {

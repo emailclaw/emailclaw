@@ -115,6 +115,14 @@ public class CronJobService implements AutoCloseable {
 
     private volatile boolean started = false;
 
+    /**
+     * Suppresses full scheduler reload when internal runtime persistence updates a job's anchor
+     * session ID during execution, avoiding clearing active {@code runningCounts} or cancelling
+     * live schedules.
+     */
+    private final ThreadLocal<Boolean> suppressInternalSaveReload =
+            ThreadLocal.withInitial(() -> false);
+
     private final ChatService chatService;
 
     private final AgentService agentService;
@@ -229,30 +237,45 @@ public class CronJobService implements AutoCloseable {
     }
 
     /**
-     * Determines whether the scheduled task is configured to reuse its target session context
-     * across executions. Defaults to {@code false} (isolated fresh session per run).
+     * Determines whether the scheduled task creates a brand-new isolated session for each run.
+     * Defaults to {@code false} (reuses the target session across executions).
      *
      * @param spec Cron job specification
-     * @return {@code true} only when {@code runtime.shareSession} is explicitly enabled
+     * @return {@code true} only when {@code runtime.alwaysNewSession} is explicitly enabled
      */
-    private static boolean isShareSessionEnabled(CronJobSpec spec) {
+    private static boolean isAlwaysNewSessionEnabled(CronJobSpec spec) {
+        return spec != null && spec.runtime() != null && spec.runtime().effectiveAlwaysNewSession();
+    }
+
+    /**
+     * Determines whether reasoning for the scheduled task should include prior chat history of the
+     * target session. Defaults to {@code false}, and always evaluates to {@code false} when
+     * {@code alwaysNewSession} is {@code true}.
+     *
+     * @param spec Cron job specification
+     * @return {@code true} only when reusing a session and {@code includeChatHistory} is enabled
+     */
+    private static boolean isIncludeChatHistoryEnabled(CronJobSpec spec) {
+        if (isAlwaysNewSessionEnabled(spec)) {
+            return false;
+        }
         return spec != null
                 && spec.runtime() != null
-                && Boolean.TRUE.equals(spec.runtime().shareSession());
+                && spec.runtime().effectiveIncludeChatHistory();
     }
 
     /**
      * Parse and complete the task session (ChatSessionInfo) associated with the job.
      *
-     * <p>When {@code runtime.shareSession} is {@code false} (the default), each execution creates
-     * an isolated fresh session so no anchor task session needs to be pre-created. When {@code
-     * runtime.shareSession} is {@code true} and {@code spec.taskId} is empty or {@code default}, a
-     * shared task session is automatically created based on the job name (ID will be UUID v7), and
-     * the taskId is written back to the spec.
+     * <p>When {@code runtime.alwaysNewSession} is {@code false} (the default) and {@code
+     * spec.taskId} is empty or {@code default}, a reusable anchor task session is automatically
+     * created based on the job name (ID will be UUID v7), and the {@code taskId} is written back to
+     * the spec. When {@code runtime.alwaysNewSession} is {@code true}, each execution creates an
+     * isolated fresh session so no anchor task session needs to be pre-created.
      *
      * @param spec    Cron job spec to be saved
      * @param agentId Current agent ID
-     * @return Job spec with completed taskId when sharing sessions, or unchanged spec otherwise
+     * @return Job spec with completed taskId when reusing sessions, or unchanged spec otherwise
      */
     public CronJobSpec resolveTask(CronJobSpec spec, String agentId) {
         LOGGER.log(
@@ -267,11 +290,11 @@ public class CronJobService implements AutoCloseable {
                     targetTaskId);
             return spec;
         }
-        if (!isShareSessionEnabled(spec)) {
+        if (isAlwaysNewSessionEnabled(spec)) {
             LOGGER.log(
                     Level.FINE,
-                    "Isolated session mode (shareSession=false), skipping auto-creation of shared"
-                            + " task session: job={0}",
+                    "Always-new-session mode (alwaysNewSession=true), skipping auto-creation of"
+                            + " reusable task session: job={0}",
                     spec.name());
             return spec;
         }
@@ -289,7 +312,15 @@ public class CronJobService implements AutoCloseable {
                 Level.INFO,
                 "Cron job didn't specify associated task, auto-created: taskId={0}, name={1}",
                 new Object[] {task.getId(), task.getName()});
-        // Update dispatch session id
+        return withBoundTaskSession(spec, task.getId());
+    }
+
+    /**
+     * Returns a copy of {@code spec} bound to {@code sessionId} in both {@code taskId} and
+     * {@code dispatch.target.sessionId}.
+     */
+    private static CronJobSpec withBoundTaskSession(CronJobSpec spec, String sessionId) {
+        String channel = spec.dispatch() != null ? spec.dispatch().channel() : ChannelIds.CONSOLE;
         DispatchSpec oldDispatch = spec.dispatch();
         DispatchTarget oldTarget =
                 oldDispatch != null ? oldDispatch.target() : new DispatchTarget("", "");
@@ -297,7 +328,7 @@ public class CronJobService implements AutoCloseable {
                 new DispatchSpec(
                         oldDispatch != null ? oldDispatch.type() : "channel",
                         oldDispatch != null ? oldDispatch.channel() : channel,
-                        new DispatchTarget(oldTarget.userId(), task.getId()),
+                        new DispatchTarget(oldTarget.userId(), sessionId),
                         oldDispatch != null && oldDispatch.mode() != null
                                 ? oldDispatch.mode()
                                 : DeliveryMode.FINAL,
@@ -308,13 +339,50 @@ public class CronJobService implements AutoCloseable {
                 spec.name(),
                 spec.enabled(),
                 spec.schedule(),
-                task.getId(),
+                sessionId,
                 spec.inputPrompt(),
                 newDispatch,
                 spec.saveResultToInbox(),
                 spec.runtime(),
                 spec.meta(),
                 spec.countdown());
+    }
+
+    /**
+     * Persists a newly created reusable anchor session ID onto the matching job specification
+     * without triggering a mid-execution scheduler reload.
+     */
+    private void persistResolvedAnchorSession(CronJobSpec spec, String sessionId) {
+        if (spec == null
+                || spec.id() == null
+                || spec.id().isBlank()
+                || sessionId == null
+                || sessionId.isBlank()) {
+            return;
+        }
+        List<CronJobSpec> jobs = new ArrayList<>(configManager.getCronJobs());
+        boolean updated = false;
+        for (int i = 0; i < jobs.size(); i++) {
+            CronJobSpec existing = jobs.get(i);
+            if (spec.id().equals(existing.id())) {
+                jobs.set(i, withBoundTaskSession(existing, sessionId));
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            return;
+        }
+        suppressInternalSaveReload.set(true);
+        try {
+            configManager.saveCronJobs(jobs);
+            LOGGER.log(
+                    Level.INFO,
+                    "Bound reusable anchor session to cron job: jobId={0}, sessionId={1}",
+                    new Object[] {spec.id(), sessionId});
+        } finally {
+            suppressInternalSaveReload.remove();
+        }
     }
 
     // ======================== Project Resolution ========================
@@ -792,7 +860,8 @@ public class CronJobService implements AutoCloseable {
             }
             ProviderInfo provider = chatService.resolveEffectiveProvider(agent);
             String modelId = chatService.resolveEffectiveModelId(agent, provider);
-            boolean shareSession = isShareSessionEnabled(spec);
+            boolean alwaysNewSession = isAlwaysNewSessionEnabled(spec);
+            boolean includeChatHistory = !alwaysNewSession && isIncludeChatHistoryEnabled(spec);
             String resolvedTaskId = spec.taskId();
             if ((resolvedTaskId == null
                             || resolvedTaskId.isBlank()
@@ -818,21 +887,22 @@ public class CronJobService implements AutoCloseable {
                                     .orElse(null);
                 }
             }
-            if (shareSession) {
+            if (!alwaysNewSession) {
                 if (originSession != null) {
                     session = originSession;
                     LOGGER.log(
                             Level.INFO,
-                            "Scheduled task reusing shared target session (shareSession=true):"
-                                    + " jobId={0}, sessionId={1}",
-                            new Object[] {jobId, session.getId()});
+                            "Scheduled task reusing target session (alwaysNewSession=false,"
+                                    + " includeChatHistory={0}): jobId={1}, sessionId={2}",
+                            new Object[] {includeChatHistory, jobId, session.getId()});
                 } else {
                     if (targetTaskId != null
                             && !targetTaskId.isBlank()
                             && !"default".equals(targetTaskId)) {
                         LOGGER.log(
                                 Level.WARNING,
-                                "Target task session not found, creating new session: taskId={0}",
+                                "Target task session not found, creating new reusable session:"
+                                        + " taskId={0}",
                                 targetTaskId);
                     }
                     session =
@@ -841,6 +911,7 @@ public class CronJobService implements AutoCloseable {
                                     ChatSessionInfo.KIND_TASK,
                                     spec.name(),
                                     resolvedProjectId);
+                    persistResolvedAnchorSession(spec, session.getId());
                 }
             } else {
                 String isolatedSessionName =
@@ -860,7 +931,7 @@ public class CronJobService implements AutoCloseable {
                 }
                 LOGGER.log(
                         Level.INFO,
-                        "Scheduled task created isolated execution session (shareSession=false):"
+                        "Scheduled task created isolated execution session (alwaysNewSession=true):"
                                 + " jobId={0}, sessionId={1}, originSessionId={2}",
                         new Object[] {
                             jobId,
@@ -903,8 +974,14 @@ public class CronJobService implements AutoCloseable {
             chatService.updateSession(session);
             LOGGER.log(
                     Level.INFO,
-                    "Scheduled task session set up: channel={0}, userId={1}, shareSession={2}",
-                    new Object[] {session.getChannel(), session.getUserId(), shareSession});
+                    "Scheduled task session set up: channel={0}, userId={1},"
+                            + " alwaysNewSession={2}, includeChatHistory={3}",
+                    new Object[] {
+                        session.getChannel(),
+                        session.getUserId(),
+                        alwaysNewSession,
+                        includeChatHistory
+                    });
             String prompt = spec.inputPrompt() != null ? spec.inputPrompt().trim() : "";
             if (prompt.isBlank()
                     && session != null
@@ -956,7 +1033,11 @@ public class CronJobService implements AutoCloseable {
                     activeSession,
                     prompt,
                     List.of(),
-                    Map.of("deliveryMode", mode),
+                    Map.of(
+                            "deliveryMode",
+                            mode,
+                            MessagePipeline.ROUTE_KEY_INCLUDE_CHAT_HISTORY,
+                            includeChatHistory),
                     new ai.emailclaw.emailclaw.service.StreamCallback() {
 
                         @Override
@@ -1187,6 +1268,12 @@ public class CronJobService implements AutoCloseable {
      * <p>Reschedule all tasks: first cancel existing schedules, then re-register based on the latest configuration.
      */
     private synchronized void onCronJobsReloaded() {
+        if (Boolean.TRUE.equals(suppressInternalSaveReload.get())) {
+            LOGGER.log(
+                    Level.FINE,
+                    "Skipping cron scheduler reload during internal anchor session persistence");
+            return;
+        }
         LOGGER.info("External change detected in cron-jobs.json, starting to reschedule...");
         // 1. Cancel all existing schedules
         for (Map.Entry<String, ScheduledFuture<?>> entry : scheduledJobs.entrySet()) {
