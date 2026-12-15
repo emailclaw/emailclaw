@@ -40,6 +40,9 @@ import reactor.core.publisher.Flux;
 public class PlanToHintMiddleware implements MiddlewareBase {
     private static final Logger LOGGER = Logger.getLogger(PlanToHintMiddleware.class.getName());
 
+    /** RuntimeContext attribute controlling whether prior session chat/plan context is included. */
+    public static final String CONTEXT_KEY_INCLUDE_CHAT_HISTORY = "emailclaw.includeChatHistory";
+
     /** Plan service reference. */
     private final PlanService planService;
 
@@ -70,6 +73,14 @@ public class PlanToHintMiddleware implements MiddlewareBase {
             ReasoningInput input,
             Function<ReasoningInput, Flux<AgentEvent>> next) {
         try {
+            if (ctx != null && Boolean.FALSE.equals(ctx.get(CONTEXT_KEY_INCLUDE_CHAT_HISTORY))) {
+                LOGGER.log(
+                        Level.FINE,
+                        "Skipping plan hint injection because includeChatHistory=false:"
+                                + " sessionId={0}",
+                        ctx.getSessionId());
+                return next.apply(input);
+            }
             String sessionId = ctx.getSessionId();
             if (sessionId == null || sessionId.isBlank()) {
                 return next.apply(input);

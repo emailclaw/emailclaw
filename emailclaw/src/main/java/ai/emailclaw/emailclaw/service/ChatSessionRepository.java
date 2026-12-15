@@ -110,6 +110,55 @@ public class ChatSessionRepository {
         }
     }
 
+    /**
+     * Appends a completed stateless-turn message sequence to the persistent session history while
+     * preserving tool-call/tool-result adjacency and flushing once to {@link AgentStateStore}.
+     *
+     * @param agentId   Agent identifier
+     * @param sessionId Target persistent session identifier
+     * @param msgs      Turn messages to archive
+     */
+    public void appendHistoryMsgs(String agentId, String sessionId, List<Msg> msgs) {
+        if (msgs == null || msgs.isEmpty()) {
+            return;
+        }
+        try {
+            AgentStateStore session = resolveStore();
+            AgentState state =
+                    Optional.ofNullable(loadAgentState(session, sessionId))
+                            .orElseGet(() -> AgentState.builder().sessionId(sessionId).build());
+            List<Msg> context = state.contextMutable();
+            int appended = 0;
+            for (Msg msg : msgs) {
+                if (msg == null) {
+                    continue;
+                }
+                if (msg.getRole() == MsgRole.TOOL
+                        && !msg.getContentBlocks(ToolResultBlock.class).isEmpty()) {
+                    int insertionIndex = findToolCallInsertionIndex(context, msg);
+                    if (insertionIndex >= 0) {
+                        context.add(insertionIndex + 1, msg);
+                    } else {
+                        context.add(msg);
+                    }
+                } else {
+                    context.add(msg);
+                }
+                appended++;
+            }
+            if (appended > 0) {
+                session.save(SESSION_USER_ID, sessionId, AGENT_STATE_KEY, state);
+                LOGGER.log(
+                        Level.INFO,
+                        "Archived turn messages to persistent session: agent={0}, session={1},"
+                                + " count={2}",
+                        new Object[] {agentId, sessionId, appended});
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "Failed to batch-append session history Msgs", e);
+        }
+    }
+
     private static int findToolCallInsertionIndex(List<Msg> context, Msg toolResultMsg) {
         Set<String> targetIds = new HashSet<>();
         for (ToolResultBlock block : toolResultMsg.getContentBlocks(ToolResultBlock.class)) {

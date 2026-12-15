@@ -82,7 +82,8 @@ Cron jobs are stored in `cron-jobs.json` with the following format:
       "runtime": {
         "maxConcurrency": 1,
         "timeoutSeconds": 120,
-        "shareSession": false
+        "alwaysNewSession": false,
+        "includeChatHistory": false
       }
     }
   ]
@@ -97,7 +98,8 @@ Cron jobs are stored in `cron-jobs.json` with the following format:
   current system timezone (the `timeZone` field in `global-config.json`).
   If specified, it must be an IANA time zone ID, e.g. `Asia/Shanghai`,
   `America/New_York`, `UTC`.
-- `runtime.shareSession`: **optional** (defaults to `false`). Each scheduled execution runs in an isolated fresh session without loading accumulated chat history (durable rules and user preferences are loaded from `MEMORY.md`). Set to `true` only when you explicitly want runs to reuse and accumulate conversation history in the target session.
+- `runtime.alwaysNewSession`: **optional** (defaults to `false`). When `false`, scheduled executions reuse the target session so all runs stay grouped in one session. Set to `true` to create a brand-new isolated session on every run.
+- `runtime.includeChatHistory`: **optional** (defaults to `false`, effective only when `alwaysNewSession` is `false`). When `false`, reasoning runs without loading prior conversation messages from the target session (while still loading durable long-term memory such as `MEMORY.md` and archiving each run to the target session). Set to `true` only when each run needs prior conversation turns from that session.
 
 ### Editing Steps (Hot Reload Supported)
 

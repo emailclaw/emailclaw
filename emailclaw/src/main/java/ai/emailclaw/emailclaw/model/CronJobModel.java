@@ -10,6 +10,7 @@
  */
 package ai.emailclaw.emailclaw.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Collections;
@@ -213,20 +214,24 @@ public final class CronJobModel {
      * @param maxConcurrency      Maximum concurrency
      * @param timeoutSeconds      Timeout in seconds
      * @param misfireGraceSeconds Grace period after misfire (seconds)
-     * @param shareSession        Whether to share session context across executions (defaults to
-     *                            {@code false} so each run uses an isolated fresh session without
-     *                            accumulating prior chat history; durable rules and preferences
-     *                            are persisted in {@code MEMORY.md}; set to {@code true} only when
-     *                            reusing the target task session history is explicitly desired)
+     * @param alwaysNewSession    Whether each scheduled execution starts a brand-new session
+     *                            (defaults to {@code false}, reusing the target task session so
+     *                            all runs remain grouped in one session)
+     * @param includeChatHistory  Whether reasoning includes prior conversation messages from the
+     *                            target session (defaults to {@code false}; meaningful only when
+     *                            {@code alwaysNewSession} is {@code false}; durable memory such as
+     *                            {@code MEMORY.md} is still loaded regardless)
      */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record JobRuntimeSpec(
             Integer maxConcurrency,
             Integer timeoutSeconds,
             Integer misfireGraceSeconds,
-            Boolean shareSession) {
+            Boolean alwaysNewSession,
+            Boolean includeChatHistory) {
 
         public static JobRuntimeSpec defaults() {
-            return new JobRuntimeSpec(1, 120, 60, false);
+            return new JobRuntimeSpec(1, 120, 60, false, false);
         }
 
         // Wrapper types (not primitives): JSON written by agents or older versions may omit
@@ -236,7 +241,25 @@ public final class CronJobModel {
             if (maxConcurrency == null || maxConcurrency < 1) maxConcurrency = 1;
             if (timeoutSeconds == null || timeoutSeconds < 1) timeoutSeconds = 120;
             if (misfireGraceSeconds == null || misfireGraceSeconds < 0) misfireGraceSeconds = 60;
-            if (shareSession == null) shareSession = false;
+            if (alwaysNewSession == null) alwaysNewSession = false;
+            if (Boolean.TRUE.equals(alwaysNewSession) || includeChatHistory == null) {
+                includeChatHistory = false;
+            }
+        }
+
+        /**
+         * Returns {@code true} when every execution should start a brand-new isolated session.
+         */
+        public boolean effectiveAlwaysNewSession() {
+            return Boolean.TRUE.equals(alwaysNewSession);
+        }
+
+        /**
+         * Returns {@code true} only when reusing an existing session ({@code alwaysNewSession ==
+         * false}) and prior conversation history should be included in reasoning.
+         */
+        public boolean effectiveIncludeChatHistory() {
+            return !effectiveAlwaysNewSession() && Boolean.TRUE.equals(includeChatHistory);
         }
     }
 

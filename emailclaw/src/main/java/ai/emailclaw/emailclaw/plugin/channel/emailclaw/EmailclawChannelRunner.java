@@ -10,6 +10,7 @@
  */
 package ai.emailclaw.emailclaw.plugin.channel.emailclaw;
 
+import ai.emailclaw.emailclaw.Launcher;
 import ai.emailclaw.emailclaw.channel.ChannelIds;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ArtifactRecord;
@@ -165,7 +166,8 @@ Why is this handshake required?
 Security notice:
 If you did not send this email, someone may be attempting to spoof your email address. No action is needed: simply ignore or delete this email. Without your explicit reply containing the TaskId, no AI models or tools will ever be invoked.
 
-""";
+"""
+                    + Launcher.APP_VERSION;
 
     /** Attachment directory name */
     private static final String ATTACHMENTS_DIR_NAME = WorkspacePaths.ATTACHMENTS_DIR;
