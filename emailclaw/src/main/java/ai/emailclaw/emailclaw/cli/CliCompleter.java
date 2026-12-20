@@ -123,10 +123,86 @@ public class CliCompleter implements Completer {
                             null,
                             null,
                             true));
+            candidates.add(
+                    new Candidate(
+                            "status",
+                            "status",
+                            GROUP_SUBCOMMANDS,
+                            "Show active mode and Orchestrator/Executor pair",
+                            null,
+                            null,
+                            true));
+            candidates.add(
+                    new Candidate(
+                            "orchestrator",
+                            "orchestrator",
+                            GROUP_SUBCOMMANDS,
+                            "Enable dual-model Orchestrator for current session",
+                            null,
+                            null,
+                            true));
+            candidates.add(
+                    new Candidate(
+                            "single",
+                            "single",
+                            GROUP_SUBCOMMANDS,
+                            "Switch current session to single-model mode",
+                            null,
+                            null,
+                            true));
+            candidates.add(
+                    new Candidate(
+                            "inherit",
+                            "inherit",
+                            GROUP_SUBCOMMANDS,
+                            "Clear session model overrides and inherit defaults",
+                            null,
+                            null,
+                            true));
         } else if ("/model".equals(primaryCmd)
                 && wordIndex == 2
                 && words.size() > 1
-                && "switch".equalsIgnoreCase(words.get(1))) {
+                && ("switch".equalsIgnoreCase(words.get(1))
+                        || "orchestrator".equalsIgnoreCase(words.get(1))
+                        || "single".equalsIgnoreCase(words.get(1)))) {
+            if ("orchestrator".equalsIgnoreCase(words.get(1))) {
+                candidates.add(
+                        new Candidate(
+                                "settings",
+                                "settings",
+                                GROUP_SUBCOMMANDS,
+                                "Show global Orchestrator settings",
+                                null,
+                                null,
+                                true));
+                candidates.add(
+                        new Candidate(
+                                "set-planner",
+                                "set-planner",
+                                GROUP_SUBCOMMANDS,
+                                "Set global default Orchestrator Model",
+                                null,
+                                null,
+                                true));
+                candidates.add(
+                        new Candidate(
+                                "set-executor",
+                                "set-executor",
+                                GROUP_SUBCOMMANDS,
+                                "Set global default Executor Model",
+                                null,
+                                null,
+                                true));
+                candidates.add(
+                        new Candidate(
+                                "set-engine",
+                                "set-engine",
+                                GROUP_SUBCOMMANDS,
+                                "Set Orchestrator engine (subagent|in-session)",
+                                null,
+                                null,
+                                true));
+            }
             if (providerService != null) {
                 for (ProviderInfo p : providerService.listProviders()) {
                     String pId = p.getId();

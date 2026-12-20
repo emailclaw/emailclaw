@@ -45,7 +45,8 @@ public class SqliteTokenUsageRepository {
                 rs.getString("model_id"),
                 rs.getLong("prompt_tokens"),
                 rs.getLong("completion_tokens"),
-                rs.getLong("cached_tokens"));
+                rs.getLong("cached_tokens"),
+                rs.getString("model_role"));
     }
 
     /**
@@ -56,7 +57,8 @@ public class SqliteTokenUsageRepository {
     public List<TokenUsageRecord> loadAll() {
         String sql =
                 """
-                SELECT usage_date, provider_id, model_id, prompt_tokens, completion_tokens, cached_tokens
+                SELECT usage_date, provider_id, model_id, prompt_tokens, completion_tokens,
+                       cached_tokens, model_role
                 FROM token_usage
                 ORDER BY id ASC
                 """;
@@ -93,8 +95,9 @@ public class SqliteTokenUsageRepository {
                     String insertSql =
                             """
                             INSERT INTO token_usage (usage_date, provider_id, model_id,
-                                                     prompt_tokens, completion_tokens, cached_tokens, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?);
+                                                     prompt_tokens, completion_tokens,
+                                                     cached_tokens, model_role, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                             """;
                     try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                         for (TokenUsageRecord r : records) {
@@ -105,7 +108,12 @@ public class SqliteTokenUsageRepository {
                                 ps.setLong(4, r.promptTokens());
                                 ps.setLong(5, r.completionTokens());
                                 ps.setLong(6, r.cachedTokens());
-                                ps.setLong(7, now);
+                                ps.setString(
+                                        7,
+                                        r.modelRole() != null && !r.modelRole().isBlank()
+                                                ? r.modelRole()
+                                                : TokenUsageRecord.DEFAULT_ROLE);
+                                ps.setLong(8, now);
                                 ps.addBatch();
                             }
                         }
@@ -127,8 +135,9 @@ public class SqliteTokenUsageRepository {
         String sql =
                 """
                 INSERT INTO token_usage (usage_date, provider_id, model_id,
-                                         prompt_tokens, completion_tokens, cached_tokens, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?);
+                                         prompt_tokens, completion_tokens,
+                                         cached_tokens, model_role, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                 """;
         databaseManager.executeUpdate(
                 conn -> {
@@ -139,16 +148,22 @@ public class SqliteTokenUsageRepository {
                         ps.setLong(4, record.promptTokens());
                         ps.setLong(5, record.completionTokens());
                         ps.setLong(6, record.cachedTokens());
-                        ps.setLong(7, DateTimeUtils.currentTimeMillis());
+                        ps.setString(
+                                7,
+                                record.modelRole() != null && !record.modelRole().isBlank()
+                                        ? record.modelRole()
+                                        : TokenUsageRecord.DEFAULT_ROLE);
+                        ps.setLong(8, DateTimeUtils.currentTimeMillis());
                         ps.executeUpdate();
                     }
                 });
         LOGGER.log(
                 Level.FINE,
-                "Recorded token usage: provider={0}, model={1}, total={2}",
+                "Recorded token usage: provider={0}, model={1}, role={2}, total={3}",
                 new Object[] {
                     record.providerId(),
                     record.modelId(),
+                    record.modelRole(),
                     record.promptTokens() + record.completionTokens()
                 });
     }

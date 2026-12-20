@@ -11,11 +11,17 @@
 package ai.emailclaw.emailclaw.ui;
 
 import ai.emailclaw.emailclaw.model.AgentInfo;
+import ai.emailclaw.emailclaw.model.DelegationMode;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
 import ai.emailclaw.emailclaw.model.ModelInfo;
+import ai.emailclaw.emailclaw.model.ModelRef;
+import ai.emailclaw.emailclaw.model.OrchestratorEngineStrategy;
+import ai.emailclaw.emailclaw.model.OrchestratorSettings;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.AgentService;
 import ai.emailclaw.emailclaw.service.ProviderCatalog;
 import ai.emailclaw.emailclaw.service.ProviderService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -32,12 +38,14 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonBar;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
+import javafx.scene.control.Spinner;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
@@ -106,6 +114,8 @@ public class ModelsView implements ViewPane {
 
     private final Runnable onDefaultModelSaved;
 
+    private final ModelRoutingService modelRoutingService;
+
     private final BorderPane root = new BorderPane();
 
     private final VBox contentArea = new VBox(0);
@@ -115,6 +125,19 @@ public class ModelsView implements ViewPane {
     private final ComboBox<ProviderInfo> defaultProvider = new ComboBox<>();
 
     private final ComboBox<ModelInfo> defaultModel = new ComboBox<>();
+
+    // Orchestrator Settings UI controls
+    private SimpleToggleSwitch orchestratorDefaultSwitch;
+    private ModelSelectionComponent orchestratorModelBtn;
+    private ComboBox<String> orchestratorEffortBox;
+    private ModelSelectionComponent executorModelBtn;
+    private ComboBox<DelegationMode> delegationModeBox;
+    private ComboBox<OrchestratorEngineStrategy> engineStrategyBox;
+    private Spinner<Integer> escalationFailuresSpinner;
+    private Spinner<Integer> maxParallelExecutorsSpinner;
+    private CheckBox routeAuxiliaryTasksCheck;
+    private ModelRef selectedOrchestratorRef = ModelRef.empty();
+    private ModelRef selectedExecutorRef = ModelRef.empty();
 
     /**
      * Current Tab: "cloud" or "local".
@@ -130,11 +153,21 @@ public class ModelsView implements ViewPane {
             AgentService agentService,
             AgentInfo currentAgent,
             Runnable onDefaultModelSaved) {
+        this(providerService, agentService, currentAgent, onDefaultModelSaved, null);
+    }
+
+    public ModelsView(
+            ProviderService providerService,
+            AgentService agentService,
+            AgentInfo currentAgent,
+            Runnable onDefaultModelSaved,
+            ModelRoutingService modelRoutingService) {
         LOGGER.info("Method execution: ModelsView constructor");
         this.providerService = providerService;
         this.agentService = agentService;
         this.currentAgent = currentAgent;
         this.onDefaultModelSaved = onDefaultModelSaved;
+        this.modelRoutingService = modelRoutingService;
         this.providerService.addReloadListener(() -> Platform.runLater(this::refresh));
         buildUi();
         refresh();
@@ -153,6 +186,9 @@ public class ModelsView implements ViewPane {
         title.getStyleClass().add("page-title");
         // ---- Default LLM area ----
         VBox defaultBlock = buildDefaultLlmBlock();
+        // ---- Orchestrator Settings area ----
+        VBox orchestratorBlock =
+                modelRoutingService != null ? buildOrchestratorSettingsBlock() : null;
         // ---- Title + Search + Refresh + Add Provider ----
         HBox headerRow = buildHeaderRow();
         // ---- Tab navigation ----
@@ -164,8 +200,251 @@ public class ModelsView implements ViewPane {
         scroll.setFitToWidth(true);
         scroll.setFitToHeight(true);
         VBox.setVgrow(scroll, Priority.ALWAYS);
-        page.getChildren().addAll(title, defaultBlock, headerRow, tabBar, scroll);
+        page.getChildren().addAll(title, defaultBlock);
+        if (orchestratorBlock != null) {
+            VBox.setMargin(orchestratorBlock, new Insets(10, 0, 0, 0));
+            page.getChildren().add(orchestratorBlock);
+        }
+        page.getChildren().addAll(headerRow, tabBar, scroll);
         root.setCenter(page);
+    }
+
+    private VBox buildOrchestratorSettingsBlock() {
+        VBox block = new VBox(8);
+        block.getStyleClass().add("card-lite");
+        block.setPadding(new Insets(12));
+
+        Label heading = new Label("Orchestrator Settings");
+        heading.getStyleClass().add("fw-bold-14");
+        orchestratorDefaultSwitch = new SimpleToggleSwitch();
+        Label defaultSwitchLabel = new Label("Enable Orchestrator by default");
+        Region headSpacer = new Region();
+        HBox.setHgrow(headSpacer, Priority.ALWAYS);
+        HBox headRow =
+                new HBox(8, heading, headSpacer, defaultSwitchLabel, orchestratorDefaultSwitch);
+        headRow.setAlignment(Pos.CENTER_LEFT);
+
+        Label subtitle =
+                new Label(
+                        "Choose the models Orchestrator uses. A larger, smarter orchestrator model"
+                                + " with a faster, cheaper executor gives high quality for fewer"
+                                + " tokens.");
+        subtitle.getStyleClass().add("muted");
+        subtitle.setWrapText(true);
+
+        orchestratorModelBtn =
+                new ModelSelectionComponent("Select Orchestrator model", providerService);
+        orchestratorModelBtn.setOnModelSelected(
+                (p, m) -> {
+                    String effort =
+                            orchestratorEffortBox != null
+                                            && orchestratorEffortBox.getValue() != null
+                                    ? orchestratorEffortBox.getValue()
+                                    : "";
+                    selectedOrchestratorRef =
+                            ModelRef.of(
+                                    p.getId(),
+                                    m.getId(),
+                                    "auto".equalsIgnoreCase(effort) ? "" : effort);
+                    orchestratorModelBtn.setText(p.getId() + " / " + m.getName());
+                });
+        orchestratorEffortBox = new ComboBox<>();
+        orchestratorEffortBox.getItems().addAll("auto", "low", "medium", "high");
+        orchestratorEffortBox.setValue("auto");
+        orchestratorEffortBox.setTooltip(new Tooltip("Optional reasoning_effort hint"));
+        HBox orchRow =
+                new HBox(
+                        8,
+                        new Label("Orchestrator Model:"),
+                        orchestratorModelBtn,
+                        new Label("Effort:"),
+                        orchestratorEffortBox);
+        orchRow.setAlignment(Pos.CENTER_LEFT);
+        Label orchHint =
+                new Label(
+                        "Plans the work, makes design decisions, and reviews the result. Pick a"
+                                + " top-tier model. You can also pick one per conversation from the"
+                                + " Orchestrator row in the model menu.");
+        orchHint.getStyleClass().add("muted");
+        orchHint.setWrapText(true);
+
+        executorModelBtn = new ModelSelectionComponent("Select Executor model", providerService);
+        executorModelBtn.setOnModelSelected(
+                (p, m) -> {
+                    selectedExecutorRef = ModelRef.of(p.getId(), m.getId());
+                    executorModelBtn.setText(p.getId() + " / " + m.getName());
+                });
+        Button suggestFastBtn = new Button("Auto-suggest fast model");
+        suggestFastBtn.getStyleClass().add("chip-btn");
+        suggestFastBtn.setOnAction(
+                e -> {
+                    ProviderInfo preferred =
+                            selectedOrchestratorRef.isConfigured()
+                                    ? providerService
+                                            .getById(selectedOrchestratorRef.providerId())
+                                            .orElse(null)
+                                    : null;
+                    modelRoutingService
+                            .suggestFastExecutorModel(preferred, selectedOrchestratorRef.modelId())
+                            .ifPresentOrElse(
+                                    ref -> {
+                                        selectedExecutorRef = ref;
+                                        executorModelBtn.setText(ref.displayLabel());
+                                    },
+                                    () ->
+                                            info(
+                                                    "No ready fast/flash/mini model found among"
+                                                            + " authorized providers. Please select"
+                                                            + " one manually."));
+                });
+        HBox execRow = new HBox(8, new Label("Executor Model:"), executorModelBtn, suggestFastBtn);
+        execRow.setAlignment(Pos.CENTER_LEFT);
+        Label execHint =
+                new Label(
+                        "Carries out the plan: searches, edits, builds, and tests. Pick a faster,"
+                                + " cheaper model.");
+        execHint.getStyleClass().add("muted");
+        execHint.setWrapText(true);
+
+        delegationModeBox = new ComboBox<>();
+        delegationModeBox.getItems().addAll(DelegationMode.STRICT, DelegationMode.ADAPTIVE);
+        delegationModeBox.setValue(DelegationMode.STRICT);
+        delegationModeBox.setTooltip(
+                new Tooltip(
+                        "STRICT (recommended): answers pure Q&A and lightweight reads directly,"
+                                + " while enforcing Executor delegation for all file edits and"
+                                + " shell/build/test commands across all model families. ADAPTIVE:"
+                                + " keeps mutating tools on the Orchestrator and lets the model"
+                                + " decide when to delegate."));
+
+        engineStrategyBox = new ComboBox<>();
+        engineStrategyBox
+                .getItems()
+                .addAll(
+                        OrchestratorEngineStrategy.SUBAGENT_DELEGATION,
+                        OrchestratorEngineStrategy.IN_SESSION_PHASE_SWITCH);
+        engineStrategyBox.setValue(OrchestratorEngineStrategy.SUBAGENT_DELEGATION);
+        engineStrategyBox.setTooltip(
+                new Tooltip(
+                        "SUBAGENT_DELEGATION isolates Executor context (recommended, works across"
+                                + " any providers). IN_SESSION_PHASE_SWITCH switches models inside"
+                                + " one stream (requires same-protocol-family providers, otherwise"
+                                + " auto-falls back)."));
+
+        escalationFailuresSpinner = new Spinner<>(1, 5, 2);
+        escalationFailuresSpinner.setPrefWidth(64);
+        maxParallelExecutorsSpinner = new Spinner<>(1, 6, 3);
+        maxParallelExecutorsSpinner.setPrefWidth(64);
+        routeAuxiliaryTasksCheck =
+                new CheckBox("Route compaction & background curation to Executor Model");
+        routeAuxiliaryTasksCheck.setSelected(true);
+
+        HBox policyRow =
+                new HBox(
+                        10,
+                        new Label("Delegation:"),
+                        delegationModeBox,
+                        new Label("Engine:"),
+                        engineStrategyBox,
+                        new Label("Escalate after failures:"),
+                        escalationFailuresSpinner,
+                        new Label("Max parallel:"),
+                        maxParallelExecutorsSpinner);
+        policyRow.setAlignment(Pos.CENTER_LEFT);
+
+        Button saveOrchBtn = new Button("Save Orchestrator Settings");
+        saveOrchBtn.getStyleClass().add("primary-btn");
+        saveOrchBtn.setOnAction(e -> saveOrchestratorSettings());
+
+        Button applyCurrentAgentBtn = new Button("Enable for Current Agent");
+        applyCurrentAgentBtn.getStyleClass().add("chip-btn");
+        applyCurrentAgentBtn.setOnAction(
+                e -> {
+                    saveOrchestratorSettings();
+                    if (currentAgent != null) {
+                        currentAgent.setModelMode(ModelExecutionMode.ORCHESTRATOR);
+                        agentService.save();
+                        if (onDefaultModelSaved != null) {
+                            onDefaultModelSaved.run();
+                        }
+                        info(
+                                "Orchestrator mode enabled for agent '"
+                                        + currentAgent.getName()
+                                        + "'.");
+                    }
+                });
+
+        HBox btnRow = new HBox(8, saveOrchBtn, applyCurrentAgentBtn);
+        btnRow.setAlignment(Pos.CENTER_LEFT);
+
+        block.getChildren()
+                .addAll(
+                        headRow,
+                        subtitle,
+                        orchRow,
+                        orchHint,
+                        execRow,
+                        execHint,
+                        policyRow,
+                        routeAuxiliaryTasksCheck,
+                        btnRow);
+        return block;
+    }
+
+    private void saveOrchestratorSettings() {
+        if (modelRoutingService == null) {
+            return;
+        }
+        OrchestratorSettings settings = modelRoutingService.getGlobalSettings();
+        settings.setEnabledByDefault(orchestratorDefaultSwitch.isSelected());
+        String effort =
+                orchestratorEffortBox.getValue() == null
+                                || "auto".equalsIgnoreCase(orchestratorEffortBox.getValue())
+                        ? ""
+                        : orchestratorEffortBox.getValue();
+        settings.setOrchestratorModel(
+                selectedOrchestratorRef.isConfigured()
+                        ? ModelRef.of(
+                                selectedOrchestratorRef.providerId(),
+                                selectedOrchestratorRef.modelId(),
+                                effort)
+                        : ModelRef.empty());
+        settings.setExecutorModel(selectedExecutorRef);
+        settings.setDelegationMode(delegationModeBox.getValue());
+        settings.setEngineStrategy(engineStrategyBox.getValue());
+        settings.setMaxConsecutiveExecutorFailures(escalationFailuresSpinner.getValue());
+        settings.setMaxParallelExecutors(maxParallelExecutorsSpinner.getValue());
+        settings.setRouteAuxiliaryTasksToExecutor(routeAuxiliaryTasksCheck.isSelected());
+        modelRoutingService.saveGlobalSettings(settings);
+        if (onDefaultModelSaved != null) {
+            onDefaultModelSaved.run();
+        }
+        info("Orchestrator settings saved.");
+    }
+
+    private void refreshOrchestratorSettingsUi() {
+        if (modelRoutingService == null || orchestratorDefaultSwitch == null) {
+            return;
+        }
+        OrchestratorSettings s = modelRoutingService.getGlobalSettings();
+        orchestratorDefaultSwitch.setSelected(s.isEnabledByDefault());
+        selectedOrchestratorRef = s.getOrchestratorModel();
+        selectedExecutorRef = s.getExecutorModel();
+        orchestratorModelBtn.setText(
+                selectedOrchestratorRef.isConfigured()
+                        ? selectedOrchestratorRef.displayLabel()
+                        : "Select Orchestrator model");
+        String effort = selectedOrchestratorRef.reasoningEffort();
+        orchestratorEffortBox.setValue(effort.isBlank() ? "auto" : effort);
+        executorModelBtn.setText(
+                selectedExecutorRef.isConfigured()
+                        ? selectedExecutorRef.displayLabel()
+                        : "Select Executor model");
+        delegationModeBox.setValue(s.getDelegationMode());
+        engineStrategyBox.setValue(s.getEngineStrategy());
+        escalationFailuresSpinner.getValueFactory().setValue(s.getMaxConsecutiveExecutorFailures());
+        maxParallelExecutorsSpinner.getValueFactory().setValue(s.getMaxParallelExecutors());
+        routeAuxiliaryTasksCheck.setSelected(s.isRouteAuxiliaryTasksToExecutor());
     }
 
     private VBox buildDefaultLlmBlock() {
@@ -1313,6 +1592,7 @@ public class ModelsView implements ViewPane {
         } else if (!defaultModel.getItems().isEmpty() && defaultModel.getValue() == null) {
             defaultModel.getSelectionModel().selectFirst();
         }
+        refreshOrchestratorSettingsUi();
         renderTabContent();
     }
 }

@@ -14,13 +14,21 @@ import ai.emailclaw.emailclaw.ApplicationBootstrap;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ChatMessagePart;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
+import ai.emailclaw.emailclaw.model.ModelRef;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.AgentService;
 import ai.emailclaw.emailclaw.service.ChatService;
+import ai.emailclaw.emailclaw.service.MessagePipeline;
+import ai.emailclaw.emailclaw.service.orchestrator.ExecutionModelOverride;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import io.agentscope.core.message.Msg;
 import java.io.PrintWriter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -83,14 +91,6 @@ public class CliRunExecutor {
             return 1;
         }
 
-        ProviderInfo provider = chatService.resolveEffectiveProvider(agent);
-        String modelId = chatService.resolveEffectiveModelId(agent, provider);
-        if (provider == null || modelId == null) {
-            System.err.println(
-                    "[Error] No provider or model configured for agent: " + agent.getId());
-            return 1;
-        }
-
         ChatSessionInfo session = null;
         if (options.sessionId() != null && !options.sessionId().isBlank()) {
             session = chatService.findSession(options.sessionId());
@@ -99,10 +99,31 @@ public class CliRunExecutor {
             session = chatService.newSession(agent.getId());
         }
 
+        ExecutionModelOverride callOverride = buildExecutionOverride(options);
+        ResolvedExecutionPlan plan = chatService.resolveExecutionPlan(agent, session, callOverride);
+        ProviderInfo provider =
+                plan.primarySpec() != null
+                        ? plan.primarySpec().provider()
+                        : chatService.resolveEffectiveProvider(agent);
+        String modelId =
+                plan.primarySpec() != null
+                        ? plan.primarySpec().modelId()
+                        : chatService.resolveEffectiveModelId(agent, provider);
+        if (provider == null || modelId == null || modelId.isBlank()) {
+            System.err.println(
+                    "[Error] No provider or model configured for agent: " + agent.getId());
+            return 1;
+        }
+
+        Map<String, Object> route = new LinkedHashMap<>();
+        if (!callOverride.isEmpty()) {
+            route.put(MessagePipeline.ROUTE_KEY_EXECUTION_OVERRIDE, callOverride);
+        }
+
         LOGGER.log(
                 Level.INFO,
-                "Executing one-off CLI prompt with agent={0}, model={1}, session={2}",
-                new Object[] {agent.getId(), modelId, session.getId()});
+                "Executing one-off CLI prompt with agent={0}, mode={1}, model={2}, session={3}",
+                new Object[] {agent.getId(), plan.effectiveMode(), modelId, session.getId()});
 
         List<ChatMessagePart> collectedParts = new ArrayList<>();
         AtomicBoolean completed = new AtomicBoolean(false);
@@ -114,6 +135,8 @@ public class CliRunExecutor {
                     modelId,
                     session,
                     prompt,
+                    List.of(),
+                    route,
                     new ai.emailclaw.emailclaw.service.StreamCallback() {
                         @Override
                         public void onPart(ChatMessagePart part, boolean startsNew) {
@@ -138,9 +161,18 @@ public class CliRunExecutor {
             }
         } else {
             CliStreamRenderer renderer = new CliStreamRenderer(writer, options.quiet());
-            chatService.sendMessage(agent, provider, modelId, session, prompt, renderer);
+            chatService.sendMessage(
+                    agent, provider, modelId, session, prompt, List.of(), route, renderer);
         }
 
         return 0;
+    }
+
+    private static ExecutionModelOverride buildExecutionOverride(CliOptions options) {
+        ModelExecutionMode mode =
+                ModelExecutionMode.fromString(options.executionMode(), ModelExecutionMode.INHERIT);
+        ModelRef orchRef = ModelRoutingService.parseModelRefString(options.orchestratorModel());
+        ModelRef execRef = ModelRoutingService.parseModelRefString(options.executorModel());
+        return new ExecutionModelOverride(mode, ModelRef.empty(), orchRef, execRef);
     }
 }

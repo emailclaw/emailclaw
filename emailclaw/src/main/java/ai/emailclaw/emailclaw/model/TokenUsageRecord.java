@@ -19,20 +19,40 @@ public record TokenUsageRecord(
         String modelId,
         long promptTokens,
         long completionTokens,
-        long cachedTokens) {
+        long cachedTokens,
+        String modelRole) {
+
+    public static final String DEFAULT_ROLE = "single";
+
     public TokenUsageRecord {
         if (date == null) date = "";
         if (providerId == null) providerId = "";
         if (modelId == null) modelId = "";
+        if (modelRole == null || modelRole.isBlank()) {
+            modelRole = DEFAULT_ROLE;
+        } else {
+            modelRole = modelRole.trim().toLowerCase();
+        }
     }
 
-    /** Backward compatibility: defaults to 0 when there is no cachedTokens. */
+    /** Backward compatibility: defaults to {@value #DEFAULT_ROLE} role. */
+    public TokenUsageRecord(
+            String date,
+            String providerId,
+            String modelId,
+            long promptTokens,
+            long completionTokens,
+            long cachedTokens) {
+        this(date, providerId, modelId, promptTokens, completionTokens, cachedTokens, DEFAULT_ROLE);
+    }
+
+    /** Backward compatibility: defaults to 0 cachedTokens and {@value #DEFAULT_ROLE} role. */
     public TokenUsageRecord(
             String date,
             String providerId,
             String modelId,
             long promptTokens,
             long completionTokens) {
-        this(date, providerId, modelId, promptTokens, completionTokens, 0);
+        this(date, providerId, modelId, promptTokens, completionTokens, 0, DEFAULT_ROLE);
     }
 }

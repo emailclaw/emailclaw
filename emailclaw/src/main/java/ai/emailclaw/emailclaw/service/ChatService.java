@@ -20,6 +20,9 @@ import ai.emailclaw.emailclaw.model.ChatSessionInfo;
 import ai.emailclaw.emailclaw.model.DeliveryMode;
 import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
+import ai.emailclaw.emailclaw.service.orchestrator.ExecutionModelOverride;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.AppPaths;
@@ -50,6 +53,7 @@ import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.gateway.LocalSessionTurnGate;
 import io.agentscope.harness.agent.gateway.SessionTurnGate;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -91,14 +95,19 @@ public class ChatService {
             StreamCallback callback) {
         AgentInfo agent = agentService.findById(agentId).orElse(null);
         if (agent == null) return;
-        ProviderInfo provider = providerService.getById(agent.getProviderId()).orElse(null);
+        ChatSessionInfo sessionInfo = findSession(sessionId);
+        ResolvedExecutionPlan plan = modelRoutingService.resolve(agent, sessionInfo);
+        ProviderInfo provider =
+                plan.primarySpec() != null
+                        ? plan.primarySpec().provider()
+                        : resolveEffectiveProvider(agent);
         String modelId =
-                agent.getModelId() != null && !agent.getModelId().isBlank()
-                        ? agent.getModelId()
-                        : provider.allModels().stream()
-                                .findFirst()
-                                .map(m -> m.getId())
-                                .orElse(null);
+                plan.primarySpec() != null
+                        ? plan.primarySpec().modelId()
+                        : resolveEffectiveModelId(agent, provider);
+        if (provider == null || modelId == null || modelId.isBlank()) {
+            return;
+        }
         sendMessage(agent, provider, modelId, sessionId, prompt, attachmentPaths, route, callback);
     }
 
@@ -204,7 +213,11 @@ public class ChatService {
             LOGGER.log(Level.WARNING, "Cannot resume session wakeup: agent {0} not found", agentId);
             return;
         }
-        ProviderInfo provider = providerService.getById(agent.getProviderId()).orElse(null);
+        ResolvedExecutionPlan plan = modelRoutingService.resolve(agent, sessionInfo);
+        ProviderInfo provider =
+                plan.primarySpec() != null
+                        ? plan.primarySpec().provider()
+                        : providerService.getById(agent.getProviderId()).orElse(null);
         if (provider == null) {
             LOGGER.log(
                     Level.WARNING,
@@ -213,12 +226,14 @@ public class ChatService {
             return;
         }
         String modelId =
-                agent.getModelId() != null && !agent.getModelId().isBlank()
-                        ? agent.getModelId()
-                        : provider.allModels().stream()
-                                .findFirst()
-                                .map(ai.emailclaw.emailclaw.model.ModelInfo::getId)
-                                .orElse(null);
+                plan.primarySpec() != null
+                        ? plan.primarySpec().modelId()
+                        : (agent.getModelId() != null && !agent.getModelId().isBlank()
+                                ? agent.getModelId()
+                                : provider.allModels().stream()
+                                        .findFirst()
+                                        .map(ai.emailclaw.emailclaw.model.ModelInfo::getId)
+                                        .orElse(null));
         sendMessage(agent, provider, modelId, sessionInfo, null, List.of(), Map.of(), callback);
     }
 
@@ -308,6 +323,8 @@ public class ChatService {
 
     private final AgentRuntimeDispatcher agentRuntimeDispatcher;
 
+    private final ModelRoutingService modelRoutingService;
+
     public ChatService(
             AppContext repository,
             AgentService agentService,
@@ -315,6 +332,24 @@ public class ChatService {
             ToolRuntimeContext toolRuntimeContext,
             GovernanceService governanceService,
             AgentRuntimeDispatcher agentRuntimeDispatcher) {
+        this(
+                repository,
+                agentService,
+                providerService,
+                toolRuntimeContext,
+                governanceService,
+                agentRuntimeDispatcher,
+                new ModelRoutingService(repository, providerService));
+    }
+
+    public ChatService(
+            AppContext repository,
+            AgentService agentService,
+            ProviderService providerService,
+            ToolRuntimeContext toolRuntimeContext,
+            GovernanceService governanceService,
+            AgentRuntimeDispatcher agentRuntimeDispatcher,
+            ModelRoutingService modelRoutingService) {
         this.repository = repository;
         this.offloadDir = repository.paths().offloadsDir;
         this.agentService = agentService;
@@ -322,10 +357,38 @@ public class ChatService {
         this.toolRuntimeContext = toolRuntimeContext;
         this.governanceService = governanceService;
         this.agentRuntimeDispatcher = agentRuntimeDispatcher;
+        this.modelRoutingService =
+                modelRoutingService != null
+                        ? modelRoutingService
+                        : new ModelRoutingService(repository, providerService);
         LOGGER.log(
                 Level.INFO,
                 "ChatService initialization complete (file diff handled via"
                         + " ToolResultDiffMiddleware metadata)");
+    }
+
+    public ModelRoutingService getModelRoutingService() {
+        return modelRoutingService;
+    }
+
+    /** Resolves the effective single-model or Orchestrator execution plan for an agent/session. */
+    public ResolvedExecutionPlan resolveExecutionPlan(AgentInfo agent, ChatSessionInfo session) {
+        return modelRoutingService.resolve(agent, session);
+    }
+
+    /** Resolves the effective execution plan including an optional P1 per-call override. */
+    public ResolvedExecutionPlan resolveExecutionPlan(
+            AgentInfo agent, ChatSessionInfo session, ExecutionModelOverride override) {
+        return modelRoutingService.resolve(agent, session, override);
+    }
+
+    /** Persists per-session model mode and Orchestrator/Executor overrides into SQLite. */
+    public void updateSessionModelOverride(ChatSessionInfo session) {
+        if (session == null || session.getId() == null || session.getId().isBlank()) {
+            return;
+        }
+        repository.sessionRepository().save(session);
+        updateSession(session);
     }
 
     public void setMessagePipeline(MessagePipeline messagePipeline) {
@@ -354,6 +417,10 @@ public class ChatService {
         if (agent == null) {
             return null;
         }
+        ResolvedExecutionPlan plan = modelRoutingService.resolve(agent, null);
+        if (plan.primarySpec() != null && plan.primarySpec().provider() != null) {
+            return plan.primarySpec().provider();
+        }
         if (agent.getProviderId() != null && !agent.getProviderId().isBlank()) {
             ProviderInfo provider = providerService.getById(agent.getProviderId()).orElse(null);
             if (provider != null) {
@@ -366,6 +433,14 @@ public class ChatService {
     public String resolveEffectiveModelId(AgentInfo agent, ProviderInfo provider) {
         if (provider == null) {
             return null;
+        }
+        if (agent != null) {
+            ResolvedExecutionPlan plan = modelRoutingService.resolve(agent, null);
+            if (plan.primarySpec() != null
+                    && !plan.primarySpec().modelId().isBlank()
+                    && provider.getId().equals(plan.primarySpec().providerId())) {
+                return plan.primarySpec().modelId();
+            }
         }
         if (agent != null && agent.getModelId() != null && !agent.getModelId().isBlank()) {
             return agent.getModelId();
@@ -423,13 +498,21 @@ public class ChatService {
                 return null;
             }
 
-            ProviderInfo provider = resolveEffectiveProvider(agent);
+            ChatSessionInfo sessionInfo = findSession(sessionId);
+            ResolvedExecutionPlan executionPlan = modelRoutingService.resolve(agent, sessionInfo);
+            ProviderInfo provider =
+                    executionPlan.primarySpec() != null
+                            ? executionPlan.primarySpec().provider()
+                            : resolveEffectiveProvider(agent);
             if (provider == null || provider.allModels().isEmpty()) {
                 LOGGER.log(Level.WARNING, "resumeWithConfirmResult: No available Provider");
                 return null;
             }
 
-            String modelId = resolveEffectiveModelId(agent, provider);
+            String modelId =
+                    executionPlan.primarySpec() != null
+                            ? executionPlan.primarySpec().modelId()
+                            : resolveEffectiveModelId(agent, provider);
             if (modelId == null || modelId.isBlank()) {
                 LOGGER.log(Level.WARNING, "resumeWithConfirmResult: No available Model");
                 return null;
@@ -440,13 +523,27 @@ public class ChatService {
                 config = new AgentConfiguration();
             }
 
-            ChatSessionInfo sessionInfo = findSession(sessionId);
             String effectiveSessionId =
                     (sessionId != null && !sessionId.isBlank()) ? sessionId : "default";
 
             DeliveryMode deliveryMode = resolveDeliveryMode(route);
             RuntimeContext.Builder rcBuilder =
-                    RuntimeContext.builder().sessionId(effectiveSessionId);
+                    RuntimeContext.builder()
+                            .sessionId(effectiveSessionId)
+                            .put(
+                                    EmailclawArtifactDeliveryTarget.CONTEXT_KEY_PARENT_SESSION_ID,
+                                    effectiveSessionId);
+            if (executionPlan.isOrchestratorActive()
+                    && (deliveryMode == DeliveryMode.FINAL
+                            || ChannelIds.EMAILCLAW.equalsIgnoreCase(channel)
+                            || "cron".equalsIgnoreCase(channel))) {
+                rcBuilder.put(AgentSpawnTool.CTX_FORCE_SYNC, true);
+                rcBuilder.put(
+                        AgentSpawnTool.CTX_FORCE_SYNC_TIMEOUT_SECONDS,
+                        Math.max(
+                                60,
+                                executionPlan.policySnapshot().getExecutorSyncTimeoutSeconds()));
+            }
             if (sessionInfo != null && sessionInfo.getUserId() != null) {
                 rcBuilder.userId(sessionInfo.getUserId());
             }
@@ -496,7 +593,7 @@ public class ChatService {
             Msg result;
             try (HarnessAgent reactAgent =
                     agentRuntimeDispatcher.buildAgent(
-                            agent, provider, modelId, config, channel, effectiveSessionId)) {
+                            agent, executionPlan, config, channel, effectiveSessionId)) {
 
                 List<ConfirmResult> normalizedConfirmResults =
                         confirmResults != null

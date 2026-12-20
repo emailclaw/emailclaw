@@ -14,7 +14,10 @@ import ai.emailclaw.emailclaw.model.AcpAgentInfo;
 import ai.emailclaw.emailclaw.model.AgentConfiguration;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
+import ai.emailclaw.emailclaw.model.DelegationMode;
 import ai.emailclaw.emailclaw.model.ModelInfo;
+import ai.emailclaw.emailclaw.model.OrchestratorEngineStrategy;
+import ai.emailclaw.emailclaw.model.OrchestratorSettings;
 import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.SecuritySettings;
@@ -22,6 +25,15 @@ import ai.emailclaw.emailclaw.model.SkillInfo;
 import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoryRecallMiddleware;
+import ai.emailclaw.emailclaw.service.orchestrator.ExecutorEscalationMiddleware;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelAttributionMiddleware;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.OrchestratorPhaseRoutingMiddleware;
+import ai.emailclaw.emailclaw.service.orchestrator.OrchestratorPromptBuilder;
+import ai.emailclaw.emailclaw.service.orchestrator.ParallelExecutorGateMiddleware;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
+import ai.emailclaw.emailclaw.service.orchestrator.SubagentApprovalEscalationMiddleware;
 import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.service.skill.EmailclawSkillVisibilityFilter;
@@ -31,6 +43,7 @@ import ai.emailclaw.emailclaw.tools.ShellToolConfig;
 import ai.emailclaw.emailclaw.util.FileNameUtils;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
@@ -47,8 +60,6 @@ import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.skill.curator.SkillCuratorConfig;
-import io.agentscope.harness.agent.subagent.SubagentDeclaration;
-import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
@@ -58,6 +69,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -155,6 +167,8 @@ public class AgentRuntimeDispatcher {
 
     private final ArtifactDeliveryTarget artifactDeliveryTarget;
 
+    private final ModelRoutingService modelRoutingService;
+
     public AgentRuntimeDispatcher(
             AppContext repository,
             ToolService toolService,
@@ -169,6 +183,38 @@ public class AgentRuntimeDispatcher {
             MemoryRecallMiddleware memoryRecallMiddleware,
             ChatSessionRepository chatSessionRepository,
             ArtifactDeliveryTarget artifactDeliveryTarget) {
+        this(
+                repository,
+                toolService,
+                skillService,
+                toolRuntimeContext,
+                governanceService,
+                rateLimitMiddleware,
+                adaptiveFinalAnswerFilterMiddleware,
+                toolResultDiffMiddleware,
+                messageBusService,
+                planToHintMiddleware,
+                memoryRecallMiddleware,
+                chatSessionRepository,
+                artifactDeliveryTarget,
+                null);
+    }
+
+    public AgentRuntimeDispatcher(
+            AppContext repository,
+            ToolService toolService,
+            SkillService skillService,
+            ToolRuntimeContext toolRuntimeContext,
+            GovernanceService governanceService,
+            RateLimitMiddleware rateLimitMiddleware,
+            AdaptiveFinalAnswerFilterMiddleware adaptiveFinalAnswerFilterMiddleware,
+            ToolResultDiffMiddleware toolResultDiffMiddleware,
+            MessageBusService messageBusService,
+            PlanToHintMiddleware planToHintMiddleware,
+            MemoryRecallMiddleware memoryRecallMiddleware,
+            ChatSessionRepository chatSessionRepository,
+            ArtifactDeliveryTarget artifactDeliveryTarget,
+            ModelRoutingService modelRoutingService) {
         this.repository = repository;
         this.toolService = toolService;
         this.skillService = skillService;
@@ -182,6 +228,7 @@ public class AgentRuntimeDispatcher {
         this.memoryRecallMiddleware = memoryRecallMiddleware;
         this.chatSessionRepository = chatSessionRepository;
         this.artifactDeliveryTarget = artifactDeliveryTarget;
+        this.modelRoutingService = modelRoutingService;
     }
 
     /**
@@ -231,25 +278,70 @@ public class AgentRuntimeDispatcher {
             String sessionId,
             AgentStateStore stateStoreOverride,
             boolean refreshFrozenMemorySnapshot) {
+        ResolvedModelSpec fallbackSpec = resolveLegacyFallbackSpec(agent, provider);
+        ResolvedExecutionPlan plan =
+                ResolvedExecutionPlan.single(
+                        provider, selectedModel(provider, modelId), modelId, fallbackSpec);
+        return buildAgent(
+                agent,
+                plan,
+                config,
+                channel,
+                sessionId,
+                stateStoreOverride,
+                refreshFrozenMemorySnapshot);
+    }
+
+    /**
+     * Build a {@link HarnessAgent} using a resolved single-model or dual-model Orchestrator
+     * execution plan.
+     */
+    public HarnessAgent buildAgent(
+            AgentInfo agent,
+            ResolvedExecutionPlan executionPlan,
+            AgentConfiguration config,
+            String channel,
+            String sessionId) {
+        return buildAgent(agent, executionPlan, config, channel, sessionId, null, false);
+    }
+
+    /**
+     * Build a {@link HarnessAgent} using a resolved execution plan with optional ephemeral state
+     * isolation.
+     */
+    public HarnessAgent buildAgent(
+            AgentInfo agent,
+            ResolvedExecutionPlan executionPlan,
+            AgentConfiguration config,
+            String channel,
+            String sessionId,
+            AgentStateStore stateStoreOverride,
+            boolean refreshFrozenMemorySnapshot) {
+        ResolvedModelSpec primarySpec = executionPlan.primarySpec();
+        ProviderInfo provider = primarySpec.provider();
+        String modelId = primarySpec.modelId();
+        boolean orchestratorActive = executionPlan.isOrchestratorActive();
         LOGGER.log(
                 Level.FINE,
-                "Building HarnessAgent: provider={0}, model={1}",
-                new Object[] {provider.getId(), modelId});
+                "Building HarnessAgent: mode={0}, provider={1}, model={2}",
+                new Object[] {executionPlan.effectiveMode(), provider.getId(), modelId});
         LOGGER.log(
                 Level.INFO,
-                "Agent building started: agent={0}, provider={1}, model={2}, channel={3}",
-                new Object[] {agent.getId(), provider.getId(), modelId, channel});
-        OpenAIChatModel model =
-                OpenAIChatModel.builder()
-                        .apiKey(ProviderRequestOptions.apiKeyFor(provider))
-                        .baseUrl(provider.getBaseUrl())
-                        .modelName(modelId)
-                        .stream(true)
-                        .generateOptions(
-                                buildGenerateOptions(provider, selectedModel(provider, modelId)))
-                        .nativeStructuredOutputWithTools(
-                                provider.isNativeStructuredOutputWithTools())
-                        .build();
+                "Agent building started: agent={0}, mode={1}, provider={2}, model={3},"
+                        + " executor={4}, channel={5}",
+                new Object[] {
+                    agent.getId(),
+                    executionPlan.effectiveMode(),
+                    provider.getId(),
+                    modelId,
+                    orchestratorActive
+                            ? executionPlan.executorSpec().providerId()
+                                    + "/"
+                                    + executionPlan.executorSpec().modelId()
+                            : "none",
+                    channel
+                });
+        OpenAIChatModel model = buildChatModel(primarySpec);
         String configuredName =
                 config.getProfileName() == null ? "" : config.getProfileName().trim();
         if (configuredName.isBlank()) {
@@ -303,8 +395,9 @@ public class AgentRuntimeDispatcher {
                         : System.getProperty("user.home", "");
 
         String mountedTargetDirsSummary = formatMountedAdditionalDirs(project);
+        String enabledAcpSummary = formatEnabledAcpAgents();
 
-        sysPrompt +=
+        String contextInfoSection =
                 String.format(
                         "\n\n"
                                 + "# Context Information\n"
@@ -323,7 +416,8 @@ public class AgentRuntimeDispatcher {
                                 + " omit `working_directory` when running shell commands here)\n"
                                 + "- Mounted Target Project Directories (additionalDirs): %s\n"
                                 + "- Agent Workspace Directory: %s (Internal storage for agent"
-                                + " memory and configuration only)\n",
+                                + " memory and configuration only)\n"
+                                + "%s",
                         channel == null ? "unknown" : channel,
                         userId,
                         sessionId == null ? "unknown" : sessionId,
@@ -333,7 +427,12 @@ public class AgentRuntimeDispatcher {
                         projectNameStr,
                         projectRoot,
                         mountedTargetDirsSummary,
-                        agentWorkspace);
+                        agentWorkspace,
+                        enabledAcpSummary);
+        sysPrompt += contextInfoSection;
+        if (orchestratorActive) {
+            sysPrompt += OrchestratorPromptBuilder.buildOrchestratorProtocol(executionPlan);
+        }
 
         Toolkit toolkit = toolService.buildToolkit(toolRuntimeContext);
         if (toolRuntimeContext != null && toolRuntimeContext.getCuratedMemoryStore() != null) {
@@ -556,6 +655,47 @@ public class AgentRuntimeDispatcher {
                 new EmailclawSkillVisibilityFilter(
                         agent.getId(), channel, skillService, agentWorkspace);
 
+        boolean inSessionPhaseSwitch =
+                orchestratorActive
+                        && executionPlan.engineStrategy()
+                                == OrchestratorEngineStrategy.IN_SESSION_PHASE_SWITCH;
+        CompactionConfig.Builder compactionBuilder =
+                CompactionConfig.builder().flushBeforeCompact(true);
+        if (orchestratorActive
+                && executionPlan.policySnapshot().isRouteAuxiliaryTasksToExecutor()) {
+            compactionBuilder.model(buildChatModel(executionPlan.executorSpec()));
+        } else if (!orchestratorActive && modelRoutingService != null) {
+            modelRoutingService
+                    .resolveAuxiliaryModel(agent)
+                    .ifPresent(aux -> compactionBuilder.model(buildChatModel(aux)));
+        }
+        if (inSessionPhaseSwitch) {
+            Integer alignedTrigger = computeAlignedCompactionTriggerTokens(executionPlan);
+            if (alignedTrigger != null && alignedTrigger > 0) {
+                compactionBuilder.triggerTokens(alignedTrigger);
+                LOGGER.log(
+                        Level.INFO,
+                        "Aligned IN_SESSION_PHASE_SWITCH compaction triggerTokens={0} for"
+                                + " pair {1} <-> {2}",
+                        new Object[] {
+                            alignedTrigger,
+                            executionPlan.primarySpec().modelId(),
+                            executionPlan.executorSpec().modelId()
+                        });
+            }
+        }
+
+        ResolvedModelSpec fallbackSpec = executionPlan.primaryFallbackSpec();
+        ModelAttributionMiddleware parentAttributionMiddleware =
+                new ModelAttributionMiddleware(
+                        provider.getId(),
+                        modelId,
+                        fallbackSpec != null ? fallbackSpec.providerId() : null,
+                        fallbackSpec != null ? fallbackSpec.modelId() : null,
+                        orchestratorActive
+                                ? ModelAttributionMiddleware.ROLE_ORCHESTRATOR
+                                : ModelAttributionMiddleware.ROLE_SINGLE);
+
         AgentStateStore effectiveStateStore =
                 stateStoreOverride != null ? stateStoreOverride : repository.agentStateStore();
         HarnessAgent.Builder builder =
@@ -577,7 +717,7 @@ public class AgentRuntimeDispatcher {
                         .disableWebTools()
                         .disableMemoryTools()
                         .disableMemoryHooks()
-                        .compaction(CompactionConfig.builder().flushBeforeCompact(true).build())
+                        .compaction(compactionBuilder.build())
                         // Control Agent execution phase (read-only gate + plan_enter/write/exit
                         // tools)
                         .enablePlanMode()
@@ -594,36 +734,17 @@ public class AgentRuntimeDispatcher {
                         .enablePendingToolRecovery(true)
                         .maxIters(Math.max(1, config.getMaxIterations()))
                         .permissionContext(permissionContext)
+                        .middleware(parentAttributionMiddleware)
                         .middleware(rateLimitMiddleware)
                         .middleware(adaptiveFinalAnswerFilterMiddleware)
                         .middleware(toolResultDiffMiddleware)
                         .middleware(planToHintMiddleware)
                         .middleware(memoryRecallMiddleware);
 
-        if (agent.getFallbackModelId() != null && !agent.getFallbackModelId().isBlank()) {
-            ProviderInfo fallbackProvider = provider;
-            if (agent.getFallbackProviderId() != null && !agent.getFallbackProviderId().isBlank()) {
-                fallbackProvider =
-                        repository.loadProviders().stream()
-                                .filter(p -> p.getId().equals(agent.getFallbackProviderId()))
-                                .findFirst()
-                                .orElse(provider);
-            }
-            OpenAIChatModel fallbackModel =
-                    OpenAIChatModel.builder()
-                            .apiKey(ProviderRequestOptions.apiKeyFor(fallbackProvider))
-                            .baseUrl(fallbackProvider.getBaseUrl())
-                            .modelName(agent.getFallbackModelId())
-                            .stream(true)
-                            .generateOptions(
-                                    buildGenerateOptions(
-                                            fallbackProvider,
-                                            selectedModel(
-                                                    fallbackProvider, agent.getFallbackModelId())))
-                            .nativeStructuredOutputWithTools(
-                                    fallbackProvider.isNativeStructuredOutputWithTools())
-                            .build();
+        if (fallbackSpec != null && !fallbackSpec.modelId().isBlank()) {
+            OpenAIChatModel fallbackModel = buildChatModel(fallbackSpec);
             builder.fallbackModel(fallbackModel);
+            final String fbModelId = fallbackSpec.modelId();
             builder.failoverListener(
                     (primaryModel, error) -> {
                         LOGGER.log(
@@ -633,31 +754,113 @@ public class AgentRuntimeDispatcher {
                                 new Object[] {
                                     agent.getId(),
                                     primaryModel != null ? primaryModel.getModelName() : "primary",
-                                    agent.getFallbackModelId(),
+                                    fbModelId,
                                     error != null ? error.getMessage() : "unknown"
                                 });
                     });
         }
-        // Register subagent declarations (read from ACP agent configuration)
-        List<AcpAgentInfo> acpAgents = repository.configManager().getAcpAgents();
-        for (AcpAgentInfo a : acpAgents) {
-            if (a.isEnabled()) {
-                String desc =
-                        "ACP agent: "
-                                + a.getCommand()
-                                + " "
-                                + (a.getArgs() == null ? "" : a.getArgs());
-                builder.subagent(
-                        SubagentDeclaration.builder()
-                                .name(a.getKey())
-                                .description(desc.trim())
-                                .workspaceMode(WorkspaceMode.SHARED)
-                                .persistSession(true)
-                                .inheritParentPermissions(true)
-                                .mode(SubagentDeclaration.Mode.SUBAGENT)
-                                .build());
-            }
+
+        if (modelRoutingService != null || orchestratorActive) {
+            builder.modelResolver(
+                    rawModelSpec -> resolveSubagentModel(rawModelSpec, executionPlan));
         }
+
+        // Note: External ACP CLI agents (opencode, qwen_code, claude_code, codex) are invoked as
+        // out-of-process CLI workers via AgentManagementTool (delegate_external_agent /
+        // chat_with_agent) and intentionally NOT registered as local HarnessAgent
+        // SubagentDeclarations, avoiding fake in-process clones that burn the parent model.
+
+        if (inSessionPhaseSwitch) {
+            ResolvedModelSpec orchSpec = executionPlan.primarySpec();
+            ResolvedModelSpec execSpec = executionPlan.executorSpec();
+            OpenAIChatModel execModel = buildChatModel(execSpec);
+            OrchestratorSettings policy = executionPlan.policySnapshot();
+            builder.middleware(
+                    new OrchestratorPhaseRoutingMiddleware(
+                            model,
+                            orchSpec.providerId(),
+                            orchSpec.modelId(),
+                            execModel,
+                            execSpec.providerId(),
+                            execSpec.modelId(),
+                            policy.getMaxConsecutiveExecutorFailures(),
+                            policy.isRequireOrchestratorReview()));
+            LOGGER.log(
+                    Level.INFO,
+                    "Mounted OrchestratorPhaseRoutingMiddleware (IN_SESSION_PHASE_SWITCH):"
+                            + " orchestrator={0}/{1}, executor={2}/{3}",
+                    new Object[] {
+                        orchSpec.providerId(),
+                        orchSpec.modelId(),
+                        execSpec.providerId(),
+                        execSpec.modelId()
+                    });
+        } else if (orchestratorActive) {
+            final Path finalProjectRoot = projectRoot;
+            final List<Path> finalAdditionalRoots = List.copyOf(additionalRoots);
+            final String finalContextSection = contextInfoSection;
+            builder.middleware(
+                    new ParallelExecutorGateMiddleware(
+                            executionPlan.policySnapshot().getMaxParallelExecutors()));
+
+            builder.subagentFactory(
+                    OrchestratorPromptBuilder.SUBAGENT_EXECUTOR,
+                    "Fast, cost-efficient execution worker running "
+                            + executionPlan.executorSpec().displayName()
+                            + " for file edits, code generation, shell commands, builds, and"
+                            + " tests.",
+                    ignored ->
+                            buildExecutorSubagent(
+                                    agent,
+                                    executionPlan,
+                                    config,
+                                    agentWorkspace,
+                                    finalProjectRoot,
+                                    finalAdditionalRoots,
+                                    filesystemSpec,
+                                    permissionContext,
+                                    finalContextSection,
+                                    effectiveStateStore));
+
+            builder.subagentFactory(
+                    OrchestratorPromptBuilder.SUBAGENT_EXPLORER,
+                    "Fast, strictly read-only reconnaissance specialist running "
+                            + executionPlan.executorSpec().displayName()
+                            + " for codebase scanning, file reading, grep/glob searches, and"
+                            + " lookups.",
+                    ignored ->
+                            buildExplorerSubagent(
+                                    agent,
+                                    executionPlan,
+                                    config,
+                                    agentWorkspace,
+                                    finalProjectRoot,
+                                    finalAdditionalRoots,
+                                    filesystemSpec,
+                                    finalContextSection,
+                                    effectiveStateStore));
+
+            // Override built-in general-purpose subagent so it uses Executor Model + reconciled
+            // Emailclaw toolkit instead of burning the Orchestrator Model or bypassing PathPolicy.
+            builder.subagentFactory(
+                    OrchestratorPromptBuilder.SUBAGENT_GENERAL_PURPOSE,
+                    "General-purpose execution subagent powered by Executor Model ("
+                            + executionPlan.executorSpec().displayName()
+                            + "). Use for isolated tactical tasks.",
+                    ignored ->
+                            buildExecutorSubagent(
+                                    agent,
+                                    executionPlan,
+                                    config,
+                                    agentWorkspace,
+                                    finalProjectRoot,
+                                    finalAdditionalRoots,
+                                    filesystemSpec,
+                                    permissionContext,
+                                    finalContextSection,
+                                    effectiveStateStore));
+        }
+
         builder.conflictPolicy(ConflictPolicy.APPEND_MERGE);
         LOGGER.info("Configured HarnessAgent ConflictPolicy to APPEND_MERGE");
         HarnessAgent harnessAgent = builder.build();
@@ -672,8 +875,317 @@ public class AgentRuntimeDispatcher {
                             config.getShellCommandTimeout());
             toolService.reconcileAgentToolkit(
                     agentToolkit, toolkit, toolRuntimeContext, shellToolConfig);
+            PermissionMode activeMode =
+                    permissionContext != null ? permissionContext.getMode() : PermissionMode.BYPASS;
+            if (orchestratorActive
+                    && !inSessionPhaseSwitch
+                    && executionPlan.delegationMode() == DelegationMode.STRICT
+                    && activeMode != PermissionMode.DEFAULT
+                    && activeMode != PermissionMode.ACCEPT_EDITS) {
+                removeStrictOrchestratorMutatingTools(agentToolkit);
+            }
         }
         return harnessAgent;
+    }
+
+    static Integer computeAlignedCompactionTriggerTokens(ResolvedExecutionPlan executionPlan) {
+        if (executionPlan == null
+                || executionPlan.primarySpec() == null
+                || executionPlan.executorSpec() == null) {
+            return null;
+        }
+        Integer orchWin =
+                executionPlan.primarySpec().modelInfo() != null
+                        ? executionPlan.primarySpec().modelInfo().getMaxInputLength()
+                        : null;
+        Integer execWin =
+                executionPlan.executorSpec().modelInfo() != null
+                        ? executionPlan.executorSpec().modelInfo().getMaxInputLength()
+                        : null;
+        int minWindow = 0;
+        if (orchWin != null && orchWin > 0 && execWin != null && execWin > 0) {
+            minWindow = Math.min(orchWin, execWin);
+        } else if (execWin != null && execWin > 0) {
+            minWindow = execWin;
+        } else if (orchWin != null && orchWin > 0) {
+            minWindow = orchWin;
+        }
+        if (minWindow <= 0) {
+            return null;
+        }
+        // Mirror CompactionConfig's 20k reserved headroom while guaranteeing a sane lower bound
+        return Math.max(4_000, minWindow - 20_000);
+    }
+
+    /**
+     * Builds an isolated, leaf-only Executor {@link HarnessAgent} bound to the configured Executor
+     * Model with full {@link ToolService#reconcileAgentToolkit} alignment.
+     */
+    HarnessAgent buildExecutorSubagent(
+            AgentInfo parentAgent,
+            ResolvedExecutionPlan executionPlan,
+            AgentConfiguration config,
+            Path agentWorkspace,
+            Path projectRoot,
+            List<Path> additionalRoots,
+            LocalFilesystemSpec filesystemSpec,
+            PermissionContextState permissionContext,
+            String contextInfoSection,
+            AgentStateStore stateStore) {
+        ResolvedModelSpec execSpec = executionPlan.executorSpec();
+        ResolvedModelSpec execFallback = executionPlan.executorFallbackSpec();
+        OrchestratorSettings policy = executionPlan.policySnapshot();
+
+        OpenAIChatModel execModel = buildChatModel(execSpec);
+        Toolkit subRawToolkit = toolService.buildToolkit(toolRuntimeContext);
+
+        ExecutionConfig toolExecConfig =
+                ExecutionConfig.builder()
+                        .timeout(
+                                Duration.ofSeconds(
+                                        Math.max(
+                                                config.effectiveTaskExecutionTimeoutSeconds(),
+                                                1800)))
+                        .maxAttempts(1)
+                        .build();
+
+        ModelAttributionMiddleware execAttribution =
+                new ModelAttributionMiddleware(
+                        execSpec.providerId(),
+                        execSpec.modelId(),
+                        execFallback != null ? execFallback.providerId() : null,
+                        execFallback != null ? execFallback.modelId() : null,
+                        ModelAttributionMiddleware.ROLE_EXECUTOR);
+
+        AtomicReference<Toolkit> builtSubToolkitRef = new AtomicReference<>();
+        SubagentApprovalEscalationMiddleware approvalEscalationMiddleware =
+                new SubagentApprovalEscalationMiddleware(
+                        permissionContext, builtSubToolkitRef::get);
+
+        HarnessAgent.Builder sub =
+                HarnessAgent.builder()
+                        .name(OrchestratorPromptBuilder.SUBAGENT_EXECUTOR)
+                        .agentId(
+                                parentAgent.getId()
+                                        + ":"
+                                        + OrchestratorPromptBuilder.SUBAGENT_EXECUTOR)
+                        .description("Isolated Executor worker subagent")
+                        .sysPrompt(
+                                OrchestratorPromptBuilder.buildExecutorSystemPrompt(
+                                        contextInfoSection,
+                                        policy.getMaxConsecutiveExecutorFailures()))
+                        .model(execModel)
+                        .toolkit(subRawToolkit)
+                        .toolExecutionConfig(toolExecConfig)
+                        .stateStore(stateStore)
+                        .workspace(agentWorkspace)
+                        .filesystem(filesystemSpec)
+                        .disableSubagents()
+                        .disableWebTools()
+                        .disableMemoryTools()
+                        .disableMemoryHooks()
+                        .compaction(CompactionConfig.builder().flushBeforeCompact(true).build())
+                        .enablePendingToolRecovery(true)
+                        .maxIters(policy.getExecutorMaxIterations())
+                        .permissionContext(permissionContext)
+                        .middleware(execAttribution)
+                        .middleware(approvalEscalationMiddleware)
+                        .middleware(rateLimitMiddleware)
+                        .middleware(toolResultDiffMiddleware)
+                        .middleware(
+                                new ExecutorEscalationMiddleware(
+                                        policy.getMaxConsecutiveExecutorFailures()));
+
+        if (execFallback != null && !execFallback.modelId().isBlank()) {
+            sub.fallbackModel(buildChatModel(execFallback));
+        }
+
+        HarnessAgent subAgent = sub.build();
+        Toolkit subToolkit = subAgent.getToolkit();
+        if (subToolkit != null) {
+            ShellToolConfig shellToolConfig =
+                    buildShellToolConfig(
+                            subAgent,
+                            projectRoot,
+                            agentWorkspace,
+                            additionalRoots,
+                            config.getShellCommandTimeout());
+            toolService.reconcileAgentToolkit(
+                    subToolkit, subRawToolkit, toolRuntimeContext, shellToolConfig);
+            // Enforce Orchestrator-reviews-then-delivers & no nested inter-agent detour
+            subToolkit.removeTool("deliver_artifact");
+            subToolkit.removeTool(BuiltInToolNames.CHAT_WITH_AGENT);
+            subToolkit.removeTool(BuiltInToolNames.SUBMIT_TO_AGENT);
+            subToolkit.removeTool(BuiltInToolNames.CHECK_AGENT_TASK);
+            subToolkit.removeTool(BuiltInToolNames.DELEGATE_EXTERNAL_AGENT);
+            builtSubToolkitRef.set(subToolkit);
+        }
+        return subAgent;
+    }
+
+    /**
+     * Builds a strictly read-only Explorer {@link HarnessAgent} bound to the configured Executor
+     * Model with {@link PermissionMode#EXPLORE} and shell execution disabled.
+     */
+    HarnessAgent buildExplorerSubagent(
+            AgentInfo parentAgent,
+            ResolvedExecutionPlan executionPlan,
+            AgentConfiguration config,
+            Path agentWorkspace,
+            Path projectRoot,
+            List<Path> additionalRoots,
+            LocalFilesystemSpec filesystemSpec,
+            String contextInfoSection,
+            AgentStateStore stateStore) {
+        ResolvedModelSpec execSpec = executionPlan.executorSpec();
+        ResolvedModelSpec execFallback = executionPlan.executorFallbackSpec();
+        OrchestratorSettings policy = executionPlan.policySnapshot();
+
+        OpenAIChatModel execModel = buildChatModel(execSpec);
+        Toolkit subRawToolkit = toolService.buildToolkit(toolRuntimeContext);
+
+        PermissionContextState explorePermissions =
+                PermissionContextState.builder().mode(PermissionMode.EXPLORE).build();
+
+        ModelAttributionMiddleware explorerAttribution =
+                new ModelAttributionMiddleware(
+                        execSpec.providerId(),
+                        execSpec.modelId(),
+                        execFallback != null ? execFallback.providerId() : null,
+                        execFallback != null ? execFallback.modelId() : null,
+                        ModelAttributionMiddleware.ROLE_EXPLORER);
+
+        HarnessAgent.Builder sub =
+                HarnessAgent.builder()
+                        .name(OrchestratorPromptBuilder.SUBAGENT_EXPLORER)
+                        .agentId(
+                                parentAgent.getId()
+                                        + ":"
+                                        + OrchestratorPromptBuilder.SUBAGENT_EXPLORER)
+                        .description("Strictly read-only Explorer reconnaissance subagent")
+                        .sysPrompt(
+                                OrchestratorPromptBuilder.buildExplorerSystemPrompt(
+                                        contextInfoSection))
+                        .model(execModel)
+                        .toolkit(subRawToolkit)
+                        .stateStore(stateStore)
+                        .workspace(agentWorkspace)
+                        .filesystem(filesystemSpec)
+                        .disableSubagents()
+                        .disableShellTool()
+                        .disableWebTools()
+                        .disableMemoryTools()
+                        .disableMemoryHooks()
+                        .compaction(CompactionConfig.builder().flushBeforeCompact(true).build())
+                        .enablePendingToolRecovery(true)
+                        .maxIters(policy.getExplorerMaxIterations())
+                        .permissionContext(explorePermissions)
+                        .middleware(explorerAttribution)
+                        .middleware(rateLimitMiddleware);
+
+        if (execFallback != null && !execFallback.modelId().isBlank()) {
+            sub.fallbackModel(buildChatModel(execFallback));
+        }
+
+        HarnessAgent subAgent = sub.build();
+        Toolkit subToolkit = subAgent.getToolkit();
+        if (subToolkit != null) {
+            toolService.reconcileAgentToolkit(subToolkit, subRawToolkit, toolRuntimeContext, null);
+            removeExplorerMutatingTools(subToolkit);
+        }
+        return subAgent;
+    }
+
+    private Model resolveSubagentModel(String rawModelSpec, ResolvedExecutionPlan plan) {
+        if (rawModelSpec == null || rawModelSpec.isBlank()) {
+            return null;
+        }
+        if (modelRoutingService != null) {
+            return modelRoutingService
+                    .resolveModelReference(rawModelSpec, plan)
+                    .map(this::buildChatModel)
+                    .orElse(null);
+        }
+        if ("executor".equalsIgnoreCase(rawModelSpec.trim())
+                && plan != null
+                && plan.executorSpec() != null) {
+            return buildChatModel(plan.executorSpec());
+        }
+        if ("orchestrator".equalsIgnoreCase(rawModelSpec.trim())
+                && plan != null
+                && plan.primarySpec() != null) {
+            return buildChatModel(plan.primarySpec());
+        }
+        return null;
+    }
+
+    private OpenAIChatModel buildChatModel(ResolvedModelSpec spec) {
+        ProviderInfo provider = spec.provider();
+        String modelId = spec.modelId();
+        ModelInfo modelInfo =
+                spec.modelInfo() != null ? spec.modelInfo() : selectedModel(provider, modelId);
+        return OpenAIChatModel.builder()
+                .apiKey(ProviderRequestOptions.apiKeyFor(provider))
+                .baseUrl(provider.getBaseUrl())
+                .modelName(modelId)
+                .stream(true)
+                .generateOptions(buildGenerateOptions(provider, modelInfo, spec.reasoningEffort()))
+                .nativeStructuredOutputWithTools(provider.isNativeStructuredOutputWithTools())
+                .build();
+    }
+
+    private ResolvedModelSpec resolveLegacyFallbackSpec(AgentInfo agent, ProviderInfo primary) {
+        if (agent == null
+                || agent.getFallbackModelId() == null
+                || agent.getFallbackModelId().isBlank()) {
+            return null;
+        }
+        ProviderInfo fallbackProvider = primary;
+        if (agent.getFallbackProviderId() != null && !agent.getFallbackProviderId().isBlank()) {
+            fallbackProvider =
+                    repository.loadProviders().stream()
+                            .filter(p -> p.getId().equals(agent.getFallbackProviderId()))
+                            .findFirst()
+                            .orElse(primary);
+        }
+        if (fallbackProvider == null) {
+            return null;
+        }
+        return new ResolvedModelSpec(
+                fallbackProvider,
+                selectedModel(fallbackProvider, agent.getFallbackModelId()),
+                agent.getFallbackModelId(),
+                "");
+    }
+
+    private static void removeStrictOrchestratorMutatingTools(Toolkit toolkit) {
+        for (String toolName :
+                List.of("write_file", "edit_file", "delete_file", "execute", "run_command")) {
+            toolkit.removeTool(toolName);
+        }
+    }
+
+    private static void removeExplorerMutatingTools(Toolkit toolkit) {
+        for (String toolName :
+                List.of(
+                        "write_file",
+                        "edit_file",
+                        "delete_file",
+                        "execute",
+                        "run_command",
+                        "deliver_artifact",
+                        "mount_project_additional_dirs",
+                        "manage_memory",
+                        "save_project_memory",
+                        "save_global_preference",
+                        "skill_manage",
+                        "propose_skill",
+                        BuiltInToolNames.CHAT_WITH_AGENT,
+                        BuiltInToolNames.SUBMIT_TO_AGENT,
+                        BuiltInToolNames.CHECK_AGENT_TASK,
+                        BuiltInToolNames.DELEGATE_EXTERNAL_AGENT)) {
+            toolkit.removeTool(toolName);
+        }
     }
 
     /**
@@ -704,9 +1216,11 @@ public class AgentRuntimeDispatcher {
                 sandbox, projectRoot, PathPolicy.of(policyRoots), defaultShellTimeoutSeconds);
     }
 
-    private GenerateOptions buildGenerateOptions(ProviderInfo provider, ModelInfo model) {
+    private GenerateOptions buildGenerateOptions(
+            ProviderInfo provider, ModelInfo model, String reasoningEffort) {
         Map<String, String> headers = ProviderRequestOptions.headersFor(provider);
-        Map<String, Object> bodyParams = ProviderRequestOptions.bodyParamsFor(provider, model);
+        Map<String, Object> bodyParams =
+                ProviderRequestOptions.bodyParamsFor(provider, model, reasoningEffort);
         GenerateOptions.Builder builder = GenerateOptions.builder();
         if (!headers.isEmpty()) {
             builder.additionalHeaders(headers);
@@ -725,6 +1239,33 @@ public class AgentRuntimeDispatcher {
                 .filter(item -> modelId.equals(item.getId()))
                 .findFirst()
                 .orElse(null);
+    }
+
+    private String formatEnabledAcpAgents() {
+        if (repository == null || repository.configManager() == null) {
+            return "";
+        }
+        List<AcpAgentInfo> acpAgents = repository.configManager().getAcpAgents();
+        if (acpAgents == null || acpAgents.isEmpty()) {
+            return "";
+        }
+        List<String> keys =
+                acpAgents.stream()
+                        .filter(
+                                a ->
+                                        a != null
+                                                && a.isEnabled()
+                                                && a.getKey() != null
+                                                && !a.getKey().isBlank())
+                        .map(AcpAgentInfo::getKey)
+                        .toList();
+        if (keys.isEmpty()) {
+            return "";
+        }
+        return "- External ACP CLI Agents (invoke via `delegate_external_agent` or"
+                + " `chat_with_agent`, NOT `agent_spawn`): "
+                + String.join(", ", keys)
+                + "\n";
     }
 
     /**

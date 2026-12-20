@@ -76,6 +76,27 @@ public class ChatSessionInfo implements TaskDefinition {
     private String description = "";
     private TaskStatus status = TaskStatus.ACTIVE;
 
+    /** Per-session execution mode override; defaults to INHERIT (defer to Agent/Global). */
+    private ModelExecutionMode modelMode = ModelExecutionMode.INHERIT;
+
+    /** Per-session single-model provider override (when modelMode == SINGLE). */
+    private String overrideProviderId = "";
+
+    /** Per-session single-model ID override (when modelMode == SINGLE). */
+    private String overrideModelId = "";
+
+    /** Per-session Orchestrator planner provider override (when modelMode == ORCHESTRATOR). */
+    private String overrideOrchestratorProviderId = "";
+
+    /** Per-session Orchestrator planner model ID override (when modelMode == ORCHESTRATOR). */
+    private String overrideOrchestratorModelId = "";
+
+    /** Per-session Orchestrator executor provider override (when modelMode == ORCHESTRATOR). */
+    private String overrideExecutorProviderId = "";
+
+    /** Per-session Orchestrator executor model ID override (when modelMode == ORCHESTRATOR). */
+    private String overrideExecutorModelId = "";
+
     /**
      * Get session unique identifier.
      *
@@ -253,6 +274,76 @@ public class ChatSessionInfo implements TaskDefinition {
 
     public void setStatus(TaskStatus status) {
         this.status = status;
+    }
+
+    public ModelExecutionMode getModelMode() {
+        return modelMode != null ? modelMode : ModelExecutionMode.INHERIT;
+    }
+
+    public void setModelMode(ModelExecutionMode modelMode) {
+        this.modelMode = modelMode != null ? modelMode : ModelExecutionMode.INHERIT;
+    }
+
+    public String getOverrideProviderId() {
+        return overrideProviderId != null ? overrideProviderId : "";
+    }
+
+    public void setOverrideProviderId(String overrideProviderId) {
+        this.overrideProviderId = overrideProviderId == null ? "" : overrideProviderId.trim();
+    }
+
+    public String getOverrideModelId() {
+        return overrideModelId != null ? overrideModelId : "";
+    }
+
+    public void setOverrideModelId(String overrideModelId) {
+        this.overrideModelId = overrideModelId == null ? "" : overrideModelId.trim();
+    }
+
+    public String getOverrideOrchestratorProviderId() {
+        return overrideOrchestratorProviderId != null ? overrideOrchestratorProviderId : "";
+    }
+
+    public void setOverrideOrchestratorProviderId(String overrideOrchestratorProviderId) {
+        this.overrideOrchestratorProviderId =
+                overrideOrchestratorProviderId == null ? "" : overrideOrchestratorProviderId.trim();
+    }
+
+    public String getOverrideOrchestratorModelId() {
+        return overrideOrchestratorModelId != null ? overrideOrchestratorModelId : "";
+    }
+
+    public void setOverrideOrchestratorModelId(String overrideOrchestratorModelId) {
+        this.overrideOrchestratorModelId =
+                overrideOrchestratorModelId == null ? "" : overrideOrchestratorModelId.trim();
+    }
+
+    public String getOverrideExecutorProviderId() {
+        return overrideExecutorProviderId != null ? overrideExecutorProviderId : "";
+    }
+
+    public void setOverrideExecutorProviderId(String overrideExecutorProviderId) {
+        this.overrideExecutorProviderId =
+                overrideExecutorProviderId == null ? "" : overrideExecutorProviderId.trim();
+    }
+
+    public String getOverrideExecutorModelId() {
+        return overrideExecutorModelId != null ? overrideExecutorModelId : "";
+    }
+
+    public void setOverrideExecutorModelId(String overrideExecutorModelId) {
+        this.overrideExecutorModelId =
+                overrideExecutorModelId == null ? "" : overrideExecutorModelId.trim();
+    }
+
+    public void clearModelOverrides() {
+        this.modelMode = ModelExecutionMode.INHERIT;
+        this.overrideProviderId = "";
+        this.overrideModelId = "";
+        this.overrideOrchestratorProviderId = "";
+        this.overrideOrchestratorModelId = "";
+        this.overrideExecutorProviderId = "";
+        this.overrideExecutorModelId = "";
     }
 
     // Implement TaskDefinition methods

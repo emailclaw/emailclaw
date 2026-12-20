@@ -18,6 +18,7 @@ import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.AgentService;
 import ai.emailclaw.emailclaw.service.ChatService;
 import ai.emailclaw.emailclaw.service.ProviderService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import ai.emailclaw.emailclaw.storage.AppPaths;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -112,14 +113,16 @@ public class CliSessionRunner {
                     currentSession != null ? currentSession.getId() : "none"
                 });
 
-        ProviderInfo provider =
+        ResolvedExecutionPlan initialPlan =
                 currentAgent != null
                         ? bootstrapResult
-                                .providerService()
-                                .getById(currentAgent.getProviderId())
-                                .orElse(null)
+                                .chatService()
+                                .resolveExecutionPlan(currentAgent, currentSession)
                         : null;
-        String modelName = currentAgent != null ? currentAgent.getModelId() : "auto";
+        String modelName =
+                initialPlan != null && initialPlan.primarySpec() != null
+                        ? initialPlan.summaryLabel()
+                        : (currentAgent != null ? currentAgent.getModelId() : "auto");
 
         CliTheme.printBanner(
                 writer,
@@ -215,8 +218,16 @@ public class CliSessionRunner {
                 currentSession = chatService.newSession(currentAgent.getId());
             }
 
-            ProviderInfo provider = chatService.resolveEffectiveProvider(currentAgent);
-            String modelId = chatService.resolveEffectiveModelId(currentAgent, provider);
+            ResolvedExecutionPlan turnPlan =
+                    chatService.resolveExecutionPlan(currentAgent, currentSession);
+            ProviderInfo provider =
+                    turnPlan.primarySpec() != null
+                            ? turnPlan.primarySpec().provider()
+                            : chatService.resolveEffectiveProvider(currentAgent);
+            String modelId =
+                    turnPlan.primarySpec() != null
+                            ? turnPlan.primarySpec().modelId()
+                            : chatService.resolveEffectiveModelId(currentAgent, provider);
 
             if (provider == null || modelId == null) {
                 writer.println(

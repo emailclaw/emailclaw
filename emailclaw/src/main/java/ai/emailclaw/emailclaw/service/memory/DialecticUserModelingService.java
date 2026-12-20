@@ -14,6 +14,8 @@ import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ModelInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.ProviderRequestOptions;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.WorkspacePaths;
 import ai.emailclaw.emailclaw.storage.sqlite.DatabaseManager;
@@ -84,6 +86,7 @@ public class DialecticUserModelingService implements AutoCloseable {
 
     private final DatabaseManager databaseManager;
     private final AppContext appContext;
+    private final ModelRoutingService modelRoutingService;
     private final ExecutorService executor;
 
     /**
@@ -93,9 +96,17 @@ public class DialecticUserModelingService implements AutoCloseable {
      * @param appContext application persistence context
      */
     public DialecticUserModelingService(DatabaseManager databaseManager, AppContext appContext) {
+        this(databaseManager, appContext, null);
+    }
+
+    public DialecticUserModelingService(
+            DatabaseManager databaseManager,
+            AppContext appContext,
+            ModelRoutingService modelRoutingService) {
         this.databaseManager =
                 Objects.requireNonNull(databaseManager, "databaseManager must not be null");
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
+        this.modelRoutingService = modelRoutingService;
         this.executor =
                 Executors.newSingleThreadExecutor(
                         r -> {
@@ -225,20 +236,22 @@ public class DialecticUserModelingService implements AutoCloseable {
             String sessionId,
             String userMessage,
             String assistantMessage) {
-        if (agent == null
-                || provider == null
-                || modelId == null
-                || modelId.isBlank()
-                || userMessage == null
-                || userMessage.strip().length() < 10) {
+        if (agent == null || userMessage == null || userMessage.strip().length() < 10) {
+            return;
+        }
+        Model resolvedModel = resolveDialecticModel(agent, provider, modelId);
+        if (resolvedModel == null) {
             return;
         }
         executor.submit(
                 () -> {
                     try {
-                        Model model = buildChatModel(provider, modelId);
                         runDialecticSynthesis(
-                                agent.getId(), sessionId, userMessage, assistantMessage, model);
+                                agent.getId(),
+                                sessionId,
+                                userMessage,
+                                assistantMessage,
+                                resolvedModel);
                     } catch (Exception e) {
                         LOGGER.log(
                                 Level.WARNING,
@@ -246,6 +259,27 @@ public class DialecticUserModelingService implements AutoCloseable {
                                 e);
                     }
                 });
+    }
+
+    Model resolveDialecticModel(
+            AgentInfo agent, ProviderInfo fallbackProvider, String fallbackModelId) {
+        if (modelRoutingService != null) {
+            ResolvedModelSpec aux = modelRoutingService.resolveAuxiliaryModel(agent).orElse(null);
+            if (aux != null && aux.provider() != null && !aux.modelId().isBlank()) {
+                LOGGER.log(
+                        Level.FINE,
+                        "Routing DialecticUserModeling LLM call for agent={0} to Executor"
+                                + " model={1}/{2}",
+                        new Object[] {
+                            agent != null ? agent.getId() : "null", aux.providerId(), aux.modelId()
+                        });
+                return buildChatModel(aux.provider(), aux.modelId());
+            }
+        }
+        if (fallbackProvider == null || fallbackModelId == null || fallbackModelId.isBlank()) {
+            return null;
+        }
+        return buildChatModel(fallbackProvider, fallbackModelId);
     }
 
     /**

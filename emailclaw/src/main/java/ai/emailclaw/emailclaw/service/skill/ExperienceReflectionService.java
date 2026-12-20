@@ -14,6 +14,8 @@ import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.SkillService;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
@@ -77,6 +79,7 @@ public class ExperienceReflectionService implements AutoCloseable {
 
     private final AppContext appContext;
     private final SkillService skillService;
+    private final ModelRoutingService modelRoutingService;
     private final ExecutorService executor;
 
     /**
@@ -86,8 +89,16 @@ public class ExperienceReflectionService implements AutoCloseable {
      * @param skillService skill management service
      */
     public ExperienceReflectionService(AppContext appContext, SkillService skillService) {
+        this(appContext, skillService, null);
+    }
+
+    public ExperienceReflectionService(
+            AppContext appContext,
+            SkillService skillService,
+            ModelRoutingService modelRoutingService) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.skillService = Objects.requireNonNull(skillService, "skillService must not be null");
+        this.modelRoutingService = modelRoutingService;
         this.executor =
                 Executors.newSingleThreadExecutor(
                         r -> {
@@ -150,19 +161,39 @@ public class ExperienceReflectionService implements AutoCloseable {
             Path workspace = appContext.workspaceFor(agent.getId()).toAbsolutePath().normalize();
             promoteSafeDraftsAndSyncMeta(agent.getId(), workspace, sessionId);
 
-            if (provider != null
-                    && modelId != null
-                    && !modelId.isBlank()
-                    && shouldTriggerReflection(userText, assistantText)) {
-                Model model = DialecticUserModelingService.buildChatModel(provider, modelId);
-                runReflectionPass(
-                        agent.getId(), sessionId, workspace, userText, assistantText, model);
-                promoteSafeDraftsAndSyncMeta(agent.getId(), workspace, sessionId);
+            if (shouldTriggerReflection(userText, assistantText)) {
+                Model model = resolveReflectionModel(agent, provider, modelId);
+                if (model != null) {
+                    runReflectionPass(
+                            agent.getId(), sessionId, workspace, userText, assistantText, model);
+                    promoteSafeDraftsAndSyncMeta(agent.getId(), workspace, sessionId);
+                }
             }
         } catch (Exception e) {
             LOGGER.log(
                     Level.WARNING, "Experience reflection post-turn task failed (non-critical)", e);
         }
+    }
+
+    Model resolveReflectionModel(
+            AgentInfo agent, ProviderInfo fallbackProvider, String fallbackModelId) {
+        if (modelRoutingService != null) {
+            ResolvedModelSpec aux = modelRoutingService.resolveAuxiliaryModel(agent).orElse(null);
+            if (aux != null && aux.provider() != null && !aux.modelId().isBlank()) {
+                LOGGER.log(
+                        Level.FINE,
+                        "Routing ExperienceReflection LLM call for agent={0} to Executor"
+                                + " model={1}/{2}",
+                        new Object[] {
+                            agent != null ? agent.getId() : "null", aux.providerId(), aux.modelId()
+                        });
+                return DialecticUserModelingService.buildChatModel(aux.provider(), aux.modelId());
+            }
+        }
+        if (fallbackProvider == null || fallbackModelId == null || fallbackModelId.isBlank()) {
+            return null;
+        }
+        return DialecticUserModelingService.buildChatModel(fallbackProvider, fallbackModelId);
     }
 
     /**

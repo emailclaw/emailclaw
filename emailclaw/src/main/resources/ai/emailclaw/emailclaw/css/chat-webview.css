@@ -158,4 +158,27 @@ code { font-family: 'JetBrains Mono', 'Consolas', monospace; }
 .artifact-raw-log { margin-top: 6px; padding: 8px 10px; background: #f8fafc;
   border: 1px solid #e2e8f0; border-radius: 6px; font-family: 'JetBrains Mono', 'Consolas', monospace;
   font-size: 11px; color: #334155; white-space: pre-wrap; word-break: break-all; }
+.content-sub_agent_event { background: #ffffff; border: 1px solid #d5e0ee;
+  border-left: 4px solid #6366f1; border-radius: 9px; overflow: hidden;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, .05); }
+.content-sub_agent_event.subagent-executor { border-left-color: #0d9488; }
+.content-sub_agent_event.subagent-explorer { border-left-color: #2563eb; }
+.subagent-head { background: linear-gradient(135deg, #f8fafc, #f1f5f9); letter-spacing: .02em; }
+.subagent-badge { font-weight: 800; color: #0f172a; font-size: 12px; text-transform: capitalize; }
+.subagent-model-pill { font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 11px;
+  font-weight: 600; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4;
+  border-radius: 999px; padding: 1px 8px; }
+.subagent-explorer .subagent-model-pill { color: #1d4ed8; background: #eff6ff;
+  border-color: #bfdbfe; }
+.subagent-stats { color: #64748b; font-size: 11px; font-weight: 600; }
+.subagent-head-right { display: inline-flex; align-items: center; gap: 8px; }
+.subagent-status-ok { color: #059669; background: #ecfdf5; border: 1px solid #a7f3d0;
+  border-radius: 999px; padding: 1px 7px; font-size: 10px; font-weight: 700; }
+.subagent-status-warn { color: #b45309; background: #fffbeb; border: 1px solid #fde68a;
+  border-radius: 999px; padding: 1px 7px; font-size: 10px; font-weight: 700; }
+.subagent-body.expandable-inner.collapsed { display: none; }
+.subagent-body.expandable-inner.expanded { display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px 10px 14px; background: #fafbfd; max-height: 520px; }
+.subagent-note { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px;
+  padding: 8px 10px; font-size: 13px; color: #334155; }
 

@@ -13,6 +13,8 @@ package ai.emailclaw.emailclaw.service.memory;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.ProviderService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteMemoryRepository;
 import ai.emailclaw.emailclaw.util.DateTimeUtils;
@@ -89,6 +91,7 @@ public class MemoryCuratorService implements AutoCloseable {
     private final CuratedMemoryStore curatedMemoryStore;
     private final DialecticUserModelingService dialecticUserModelingService;
     private final ProviderService providerService;
+    private final ModelRoutingService modelRoutingService;
     private final ScheduledExecutorService scheduler;
 
     /**
@@ -112,26 +115,51 @@ public class MemoryCuratorService implements AutoCloseable {
                 curatedMemoryStore,
                 dialecticUserModelingService,
                 providerService,
+                null,
                 true);
     }
 
-    /**
-     * Constructs a {@code MemoryCuratorService} with optional background scheduler startup (pass
-     * {@code false} in deterministic unit tests).
-     *
-     * @param appContext application persistence context
-     * @param memoryRepository warm-tier SQLite memory repository
-     * @param curatedMemoryStore hot-tier curated {@code MEMORY.md} store
-     * @param dialecticUserModelingService Layer 3 dialectic user modeling service
-     * @param providerService model provider service
-     * @param startScheduler whether to schedule periodic background sweeps
-     */
     public MemoryCuratorService(
             AppContext appContext,
             SqliteMemoryRepository memoryRepository,
             CuratedMemoryStore curatedMemoryStore,
             DialecticUserModelingService dialecticUserModelingService,
             ProviderService providerService,
+            ModelRoutingService modelRoutingService) {
+        this(
+                appContext,
+                memoryRepository,
+                curatedMemoryStore,
+                dialecticUserModelingService,
+                providerService,
+                modelRoutingService,
+                true);
+    }
+
+    public MemoryCuratorService(
+            AppContext appContext,
+            SqliteMemoryRepository memoryRepository,
+            CuratedMemoryStore curatedMemoryStore,
+            DialecticUserModelingService dialecticUserModelingService,
+            ProviderService providerService,
+            boolean startScheduler) {
+        this(
+                appContext,
+                memoryRepository,
+                curatedMemoryStore,
+                dialecticUserModelingService,
+                providerService,
+                null,
+                startScheduler);
+    }
+
+    public MemoryCuratorService(
+            AppContext appContext,
+            SqliteMemoryRepository memoryRepository,
+            CuratedMemoryStore curatedMemoryStore,
+            DialecticUserModelingService dialecticUserModelingService,
+            ProviderService providerService,
+            ModelRoutingService modelRoutingService,
             boolean startScheduler) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.memoryRepository =
@@ -143,6 +171,7 @@ public class MemoryCuratorService implements AutoCloseable {
                         dialecticUserModelingService,
                         "dialecticUserModelingService must not be null");
         this.providerService = providerService;
+        this.modelRoutingService = modelRoutingService;
         if (startScheduler) {
             this.scheduler =
                     Executors.newSingleThreadScheduledExecutor(
@@ -242,8 +271,21 @@ public class MemoryCuratorService implements AutoCloseable {
         LOGGER.info("MemoryCuratorService shut down");
     }
 
-    private Model resolveAgentModel(AgentInfo agent) {
+    Model resolveAgentModel(AgentInfo agent) {
+        if (modelRoutingService != null) {
+            ResolvedModelSpec aux = modelRoutingService.resolveAuxiliaryModel(agent).orElse(null);
+            if (aux != null && aux.provider() != null && !aux.modelId().isBlank()) {
+                LOGGER.log(
+                        Level.FINE,
+                        "Routing MemoryCurator LLM call for agent={0} to Executor model={1}/{2}",
+                        new Object[] {
+                            agent != null ? agent.getId() : "null", aux.providerId(), aux.modelId()
+                        });
+                return DialecticUserModelingService.buildChatModel(aux.provider(), aux.modelId());
+            }
+        }
         if (providerService == null
+                || agent == null
                 || agent.getProviderId() == null
                 || agent.getModelId() == null
                 || agent.getModelId().isBlank()) {
