@@ -52,6 +52,18 @@ public class AgentInfo {
     /** List of skill names associated with the Agent. */
     private List<String> skillNames = new ArrayList<>();
 
+    /**
+     * Execution mode for this Agent: INHERIT (follows global Orchestrator default), SINGLE, or
+     * ORCHESTRATOR.
+     */
+    private ModelExecutionMode modelMode = ModelExecutionMode.INHERIT;
+
+    /** Optional per-agent Orchestrator model override (empty inherits global setting). */
+    private ModelRef orchestratorModelOverride = ModelRef.empty();
+
+    /** Optional per-agent Executor model override (empty inherits global setting). */
+    private ModelRef executorModelOverride = ModelRef.empty();
+
     /** Get Agent unique identifier. */
     public String getId() {
         return id;
@@ -160,5 +172,31 @@ public class AgentInfo {
     /** Set list of skill names associated with the Agent. */
     public void setSkillNames(List<String> skillNames) {
         this.skillNames = skillNames;
+    }
+
+    public ModelExecutionMode getModelMode() {
+        return modelMode != null ? modelMode : ModelExecutionMode.INHERIT;
+    }
+
+    public void setModelMode(ModelExecutionMode modelMode) {
+        this.modelMode = modelMode != null ? modelMode : ModelExecutionMode.INHERIT;
+    }
+
+    public ModelRef getOrchestratorModelOverride() {
+        return orchestratorModelOverride != null ? orchestratorModelOverride : ModelRef.empty();
+    }
+
+    public void setOrchestratorModelOverride(ModelRef orchestratorModelOverride) {
+        this.orchestratorModelOverride =
+                orchestratorModelOverride != null ? orchestratorModelOverride : ModelRef.empty();
+    }
+
+    public ModelRef getExecutorModelOverride() {
+        return executorModelOverride != null ? executorModelOverride : ModelRef.empty();
+    }
+
+    public void setExecutorModelOverride(ModelRef executorModelOverride) {
+        this.executorModelOverride =
+                executorModelOverride != null ? executorModelOverride : ModelRef.empty();
     }
 }

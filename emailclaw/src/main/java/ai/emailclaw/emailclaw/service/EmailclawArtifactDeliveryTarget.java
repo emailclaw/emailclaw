@@ -20,6 +20,7 @@ import ai.emailclaw.emailclaw.util.DateTimeUtils;
 import ai.emailclaw.emailclaw.util.FileNameUtils;
 import ai.emailclaw.emailclaw.util.UuidUtils;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.harness.agent.artifact.ArtifactDeliveryRequest;
 import io.agentscope.harness.agent.artifact.ArtifactDeliveryResult;
 import io.agentscope.harness.agent.artifact.ArtifactDeliveryTarget;
@@ -42,6 +43,13 @@ public class EmailclawArtifactDeliveryTarget implements ArtifactDeliveryTarget {
 
     private static final Logger LOGGER =
             Logger.getLogger(EmailclawArtifactDeliveryTarget.class.getName());
+
+    /**
+     * RuntimeContext attribute propagated from parent orchestrator turns to child subagents so
+     * deliverables always stage against the canonical parent session (preventing orphaned email
+     * attachments).
+     */
+    public static final String CONTEXT_KEY_PARENT_SESSION_ID = "emailclaw.parentSessionId";
 
     private final AppContext repository;
     private final ProjectService projectService;
@@ -72,10 +80,7 @@ public class EmailclawArtifactDeliveryTarget implements ArtifactDeliveryTarget {
             return ArtifactDeliveryResult.fail("Artifact request or content is null");
         }
 
-        String sessionId =
-                runtimeContext != null && runtimeContext.getSessionId() != null
-                        ? runtimeContext.getSessionId()
-                        : "default";
+        String sessionId = resolveCanonicalSessionId(runtimeContext);
 
         ChatSessionInfo session =
                 repository != null && sessionId != null
@@ -180,5 +185,25 @@ public class EmailclawArtifactDeliveryTarget implements ArtifactDeliveryTarget {
             LOGGER.log(Level.SEVERE, "Failed to deliver artifact: " + fileName, e);
             return ArtifactDeliveryResult.fail("Internal delivery error: " + e.getMessage());
         }
+    }
+
+    /**
+     * Resolves the canonical session ID for staging artifacts, preferring propagated parent session
+     * identifiers so deliverables produced inside subagents attach to the user's parent session.
+     */
+    private static String resolveCanonicalSessionId(RuntimeContext runtimeContext) {
+        if (runtimeContext == null) {
+            return "default";
+        }
+        Object parentAttr = runtimeContext.get(CONTEXT_KEY_PARENT_SESSION_ID);
+        if (parentAttr instanceof String s && !s.isBlank()) {
+            return s.trim();
+        }
+        Object metaParentAttr = runtimeContext.get(AgentEvent.METADATA_PARENT_SESSION_ID);
+        if (metaParentAttr instanceof String s && !s.isBlank()) {
+            return s.trim();
+        }
+        String sid = runtimeContext.getSessionId();
+        return (sid != null && !sid.isBlank()) ? sid : "default";
     }
 }

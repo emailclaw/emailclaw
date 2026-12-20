@@ -79,12 +79,62 @@ mvn -B package -DskipTests
 ## 3. 第一次启动与模型配置
 
 1. 启动 Emailclaw 桌面应用。
-2. 打开 **Providers（模型供应商）**，新建一个 Provider。
-3. 填写 Provider 名称、Base URL、API Key，并添加该服务商允许使用的模型 ID。
-4. 打开 **Agents（智能体）**，创建或编辑 Agent，选择主模型，写入系统提示词和职责。
+2. 打开 **Settings / Models（模型设置）**，配置模型供应商的 Base URL、API Key 与允许使用的模型 ID，并设置 **Default LLM**。
+3. 打开 **Settings / Agents（智能体）** 查看 `Default Agent`（全新安装默认仅初始化干净的 `Default Agent`；如需创建角色化智能体，可点击 **+ Create Agent** 并在 **Template** 下拉框中选择 `Planner`、`Executor`、`Reviewer` 或 `Synthesizer` 模板）。
+4. 选择 Agent 的主模型、可选回退模型以及 **Execution Mode**（`INHERIT`、`SINGLE` 或 `ORCHESTRATOR`），并编写系统提示词和职责说明。
 5. 将该 Agent 设为默认 Agent；邮件任务会由默认 Agent 接收。
 
 如果配置了回退 Provider/模型，主模型调用失败时系统可按 Agent 设置进行重试或回退。请先用桌面聊天做一个简单测试，确认模型凭据和网络连接正确。
+
+### 3.1 双模型 Orchestrator 配置（Orchestrator Model + Executor Model）
+
+Emailclaw 将 **Orchestrator 模式** 作为与 Agent 身份正交的 **模型 / 执行配置层** 统一贯通 **桌面端、邮件渠道、CLI 与定时任务**——由能力更强的 **Orchestrator Model** 负责规划、架构决策、结果验收与最终附件交付，由更快更低成本的 **Executor Model** 负责检索、编辑、构建、测试与后台维护，以显著更少的 Token 成本达到旗舰级交付质量。
+
+#### 1. 四级路由优先级
+
+每次对话回合均按以下严格优先级解析生效的执行模式与双模型组合：
+
+| 优先级 | 作用域 | 配置入口 | 持久化范围 |
+| --- | --- | --- | --- |
+| **P1（最高）** | **单次调用覆写** | `emailclaw run --mode orchestrator --orchestrator-model ... --executor-model ...` | 仅本次执行生效 |
+| **P2** | **单会话级覆写** | 桌面聊天模型弹窗（**Use Orchestrator** 勾选框）或 CLI `/model orchestrator` / `/model single` | SQLite `chat_sessions`（绝不篡改 `AgentInfo`） |
+| **P3** | **Agent 默认绑定** | **Settings / Agents** → `Execution Mode` 及可选 Orchestrator/Executor 覆写 | `~/emailclaw/.config/agents.json` |
+| **P4（兜底）** | **全局 Orchestrator 设置** | **Settings / Models → Orchestrator Settings** | `~/emailclaw/.config/global-config.json` |
+
+> [!TIP]
+> **优雅降级**：若当前请求启用了 Orchestrator 模式，但配置的 `Executor Model`（及其回退模型）不可用或所属供应商未授权，Emailclaw 会自动平滑降级为 `SINGLE` 单模型模式运行并展示提示信息，避免任务中断。
+
+#### 2. 在桌面端配置与使用 Orchestrator
+
+- **全局配置（`Settings / Models → Orchestrator Settings`）**：
+  1. 如希望所有处于 `INHERIT` 模式的 Agent 与会话默认启用双模型，开启右上角 **Enable Orchestrator by default**。
+  2. 选择 **Orchestrator Model**（以及可选推理强度 **Effort**：`auto`、`low`、`medium`、`high`）。
+  3. 选择 **Executor Model**，或点击 **Auto-suggest fast model** 从已授权供应商中自动推荐高速/轻量模型。
+  4. 按需调整编排策略参数：
+     - **Delegation（委派策略）**：`STRICT` *（默认推荐：纯问答与轻量只读检查直接作答，同时对所有写/改/删文件与 Shell/构建/测试强制委派 `executor`，兼容各类第三方模型）* 或 `ADAPTIVE` *（保留父级变更工具，由模型自主判断是否委派）*。
+     - **Engine（执行引擎）**：`SUBAGENT_DELEGATION` *（默认推荐，跨厂商安全）* 或 `IN_SESSION_PHASE_SWITCH` *（同协议族单流相变引擎）*。
+     - **Escalate after failures（失败升级阈值）**（`1–5`，默认 `2`）：Executor 连续工具/命令失败达到该次数时，自动剥离工具并强制生成结构化诊断报告交回 Orchestrator 重新规划。
+     - **Max parallel（最大并行数）**（`1–6`，默认 `3`）：限制单轮并发 `agent_spawn` 子代理数量，防止触发上游 429 限流。
+     - **Route compaction & background curation to Executor Model** *（默认勾选）*：自动将上下文压缩、Layer 2 记忆策展（`MemoryCuratorService`）、Layer 3 辩证用户建模（`DialecticUserModelingService` 与 `query_user_model`）、技能策展（`EmailclawSkillCuratorService`）与回合后经验反思（`ExperienceReflectionService`）全部下沉至低成本 Executor Model。
+  5. 点击 **Save Orchestrator Settings** 保存（或点击 **Enable for Current Agent** 立即为当前 Agent 开启 `ORCHESTRATOR` 模式）。
+- **单会话快捷开关（`ChatView` 模型选择弹窗）**：
+  - 点击聊天工具栏的模型按钮，弹窗顶部置顶展示 **Orchestrator** 卡片，显示当前生效的 `Planner -> Executor` 组合，并提供 **Use Orchestrator** 勾选框与 **Orchestrator Settings** 跳转按钮。
+  - 勾选 **Use Orchestrator** 并点击 **OK** 即可**仅对当前会话**启用 Orchestrator 模式（不会修改 Agent 全局默认模型或其他会话）；在下方 **FREE** / **PRO** 列表中点击任意单模型时会自动取消勾选 **Use Orchestrator** 并切回单模型。
+  - 如需修改双模型具体配置，点击卡片右侧的 **Orchestrator Settings** 即可直达全局设置页。
+- **Agent 级默认绑定（`Settings / Agents`）**：
+  - 编辑任意 Agent 可单独指定 **Execution Mode**（`INHERIT` / `SINGLE` / `ORCHESTRATOR`）以及该 Agent 专属的 Orchestrator / Executor 模型覆写。
+
+#### 3. 双执行引擎与安全护栏
+
+| 执行引擎 | 适用场景 | 工作机制 | 安全与兼容性保障 |
+| --- | --- | --- | --- |
+| **`SUBAGENT_DELEGATION`** *（默认推荐）* | 跨厂商自由混搭（如 Gemini/Claude 规划 + DeepSeek/Flash 执行）与长程复杂任务 | Orchestrator 委派至上下文隔离的叶节点 `executor` 与严格只读 `explorer` 子代理（同时覆写内置 `general-purpose`）。 | 每个子代理均执行完整 `PathPolicy` 与工具集对齐；禁止叶节点递归派生或直接调用 `deliver_artifact`；邮件/定时任务自动注入 `CTX_FORCE_SYNC` 确保所有子任务收口后再回信。 |
+| **`IN_SESSION_PHASE_SWITCH`** *（可选进阶）* | 同协议族双模型组合（如 Gemini Pro + Flash、OpenAI Pro + Mini、DashScope Max + Flash） | 在单流会话内按 `PLANNING → EXECUTING → ESCALATED / REVIEWING` 动态切模，零子代理冷启动。 | 强制校验同协议族（跨厂商组合自动安全回退至 `SUBAGENT_DELEGATION`）、自动清洗跨模型 `ThinkingBlock` 签名、处于 `PlanMode` 时锁定 Orchestrator，并将压缩窗口对齐至 `min(orchestratorWindow, executorWindow) - 20k`。 |
+
+#### 4. 子代理阶段卡片与分角色 Token 节省看板
+
+- **可折叠子代理阶段卡片（`ChatView`）**：Orchestrator 委派执行期间，同一子代理连续产生的思考与工具调用自动聚合成默认折叠的阶段卡片，顶部展示角色徽章（`⚡ executor` 或 `🔍 explorer`）、模型胶囊、工具调用次数与状态标签（`✓ Done` / `⚠ Review`），点击即可展开查看内部工具调用与文件 Diff，主对话流保持简洁聚焦。
+- **分角色 Token 效率看板（`Settings / Token Usage`）**：每次模型调用均按真实 `(providerId, modelId, modelRole)`（`orchestrator` / `executor` / `explorer` / `single`）落库。页面顶部 **Orchestrator Efficiency & Token Offload** 卡片直观展示规划与执行 Token 占比、Executor/Explorer 分流率以及基于保守 5 倍价差估算的旗舰成本节省比例，同时在趋势图中按 `model [role]` 区分曲线。
 
 ## 4. 配置 Emailclaw Channel
 
@@ -231,6 +281,8 @@ Subject: 为 8 月产品评审整理竞品摘要
 - 审批码本身不会作为普通问题发送给模型，因此不会污染任务上下文。
 
 首次上线建议将 Agent 的权限模式设为 `default` 或 `explore`。只有在充分了解工具行为后，才考虑 `accept_edits` 或更高权限；不要把 `bypass` 用于不受信任的邮件输入。
+
+在 **Orchestrator 模式** 配合 `default` 或 `accept_edits` 权限运行时，若 `executor` 子代理尝试调用尚未放行的受控危险工具，系统不会在子线程审批中死锁：`SubagentApprovalEscalationMiddleware` 会自动拦截并返回 `[APPROVAL_REQUIRED]` 结构化报告给父级 Orchestrator，由父级在主会话发起该受控调用，触发原生邮件四位确认码审批流（或桌面端审批弹窗），并在用户确认后自动持久化 `ALLOW` 规则供后续步骤复用。
 
 ## 7. 项目、文件与自动化
 
@@ -621,6 +673,9 @@ rm -rf ~/emailclaw
   -p, --prompt <文本>             指定待执行的提示词内容
   -a, --agent <id>                指定对话所使用的目标 Agent ID
   -s, --session <id>              恢复或绑定到现有的会话 ID
+  --mode <single|orchestrator>    为本次运行覆写执行模式（单模型或双模型 Orchestrator）
+  --orchestrator-model <p/m>      为本次运行覆写 Orchestrator（规划）模型
+  --executor-model <p/m>          为本次运行覆写 Executor（执行）模型
   -q, --quiet                     静默模式（run 模式下抑制横幅与耗时等修饰文本）
   --json                          以结构化 JSON 格式输出事件数据
   -h, --help                      显示帮助信息
@@ -666,7 +721,11 @@ CLI 内置本地斜杠命令路由器。所有以 `/` 开头的命令均在本�
 | `/agent list` | 无 | 查看系统中所有已配置的 Agent，高亮标注当前活动 Agent |
 | `/agent switch` | `<AgentID>` | 热切换当前交互的 Agent 实体 |
 | `/model list` (或 `/model`) | 无 | 查看所有已配置的模型服务商（显示为 `providerId (providerName)`）及其所属模型清单 |
+| `/model status` | 无 | 显示当前会话生效的执行模式、Orchestrator/Executor 双模型组合、执行引擎及优先级来源 |
 | `/model switch` | `<模型ID>` 或 `<服务商ID>/<模型ID>` 或 `<服务商ID>:<模型ID>` | 实时热切换当前 Agent 所绑定的模型（可联动切换服务商） |
+| `/model orchestrator` | `[<规划模型>] [<执行模型>]` 或 `settings` / `set-planner` / `set-executor` / `set-engine` | 为当前会话启用 Orchestrator 模式（支持临时覆写双模型），或查看/更新全局 Orchestrator 配置 |
+| `/model single` | `[<服务商ID>/<模型ID>]` | 将当前会话切换为单模型模式（仅影响当前会话） |
+| `/model inherit` | 无 | 清除当前会话的模型覆写，恢复继承 Agent/全局默认设置 |
 | `/skills` | 无 | 盘点当前工作区已启用的技能与系统共享技能池 |
 | `/plan` | 无 | 查看当前会话生成的长期执行规划、总目标与各子任务进展状态 |
 | `/history` | `[条数]` | 显示当前会话最近的 `n` 条对话记录（默认 5 条） |
@@ -741,7 +800,33 @@ CLI 会严格校验该 `providerId` 是否存在于系统的配置服务商中�
 格式二与格式三均具备原子持久化保证，成功执行后会通过 `AgentService.save()` 立即将最新配置保存至 `~/emailclaw/.config/agents.json`。
 
 ##### 3. Tab 键交互补全支持
-在输入 `/model switch ` 后按下 <kbd>Tab</kbd> 键，CLI 会从全局服务商与模型池中动态拉取候选列表，同时提供形如 `deepseek/deepseek-chat` 的全限定补全项与 `deepseek-chat` 的简短补全项，并在候选右侧附带清晰的服务商与模型中文名称说明。
+在输入 `/model switch `、`/model orchestrator ` 或 `/model single ` 后按下 <kbd>Tab</kbd> 键，CLI 会动态拉取全局服务商与模型池，同时提供 Orchestrator 管理子命令（`settings`、`set-planner`、`set-executor`、`set-engine`）以及形如 `deepseek/deepseek-chat` 的全限定补全项与简短补全项。
+
+#### 10.3.2 在 CLI 中管理 Orchestrator 双模型模式
+
+在 `emailclaw cli` 交互式终端中，可直接通过 `/model` 子命令按会话启停 Orchestrator 模式或调整全局默认配置，无需手工编辑 JSON 文件：
+
+```bash
+# 查看当前会话生效模式、双模型组合、执行引擎与配置优先级来源
+/model status
+
+# 为当前会话启用 Orchestrator 模式（继承全局或 Agent 默认双模型）
+/model orchestrator
+
+# 为当前会话启用 Orchestrator 并临时覆写规划模型（及可选执行模型）
+/model orchestrator gemini/gemini-3.1-pro-preview
+/model orchestrator gemini/gemini-3.1-pro-preview deepseek/deepseek-chat
+
+# 将当前会话切回单模型模式，或清空会话覆写恢复继承默认
+/model single gemini/gemini-3-flash-preview
+/model inherit
+
+# 查看或修改全局 Orchestrator Settings
+/model orchestrator settings
+/model orchestrator set-planner gemini/gemini-3.1-pro-preview
+/model orchestrator set-executor gemini/gemini-3-flash-preview
+/model orchestrator set-engine subagent      # 或：in-session
+```
 
 ---
 
@@ -799,6 +884,12 @@ SUMMARY=$(emailclaw run "提取 notes.txt 中的核心要点" --quiet)
 
 # 3. 结构化 JSON 模式：方便结合 jq 或 Python 进一步处理结构化事件
 emailclaw run "查询当前项目状态" --json | jq '.[-1].text'
+
+# 4. 双模型 Orchestrator 模式：单次批处理覆写规划模型与执行模型
+emailclaw run --mode orchestrator \
+  --orchestrator-model gemini/gemini-3.1-pro-preview \
+  --executor-model gemini/gemini-3-flash-preview \
+  "排查失败的单元测试，应用最小修复并验证 Maven 构建通过"
 ```
 
 ---
@@ -850,6 +941,14 @@ Emailclaw 内置 Hermes 闭环技能自演进流水线。当 Agent 完成复杂�
 ### 我能在没有图形界面的云服务器或 Docker 容器中使用 Emailclaw 吗？
 
 可以！Emailclaw 既可以通过 `emailclaw service`（或注册为 systemd 用户级服务）作为无人值守的后台邮件守护进程运行，也可以通过 `emailclaw cli` 直接在终端中开启基于 JLine 4.5.0 的富文本交互式控制台，或者使用 `emailclaw run "<提示词>"` 进行单次任务批处理。所有会话、项目与配置完全在 `~/emailclaw` 统一持久化。
+
+### Orchestrator 模式下应该选择 `SUBAGENT_DELEGATION` 还是 `IN_SESSION_PHASE_SWITCH`？
+
+绝大多数场景建议保持默认引擎 **`SUBAGENT_DELEGATION`**：它通过独立叶节点隔离工作上下文以保护 KV Prompt Cache，支持任意跨厂商模型混搭（例如 Gemini / Claude 负责规划 + DeepSeek / Flash 负责执行），并严格区分只读 `explorer` 与变更 `executor` 权限边界。仅当规划与执行模型属于**同一协议族**（如 Gemini Pro + Gemini Flash）且希望零子代理冷启动时再选用 **`IN_SESSION_PHASE_SWITCH`**；若选择了跨厂商组合，系统会自动安全回退至 `SUBAGENT_DELEGATION` 并给出提示。
+
+### 全新安装后，旧版默认的 `planner`、`executor`、`reviewer`、`synthesizer` 四个 Agent 去哪了？
+
+由于现在任意 Agent（包括 `Default Agent`）都已原生支持双模型 **Orchestrator 模式**，全新安装默认仅初始化干净的 `Default Agent`。历史 4 个角色配置已保留为内置预设模板，需要时可在 **Settings / Agents → + Create Agent → Template** 下拉框中一键选用；老用户已有的 `agents.json` 配置会 100% 原样保留，不受影响。
 
 ## 12. 安全检查清单
 

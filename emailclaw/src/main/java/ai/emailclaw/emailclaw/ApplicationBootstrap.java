@@ -59,6 +59,7 @@ import ai.emailclaw.emailclaw.service.memory.MemoryCuratorService;
 import ai.emailclaw.emailclaw.service.memory.MemoryRecallMiddleware;
 import ai.emailclaw.emailclaw.service.memory.MemoryService;
 import ai.emailclaw.emailclaw.service.memory.ProactiveMemoryTrigger;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
 import ai.emailclaw.emailclaw.service.plan.JsonFilePlanStore;
 import ai.emailclaw.emailclaw.service.plan.PlanBroadcaster;
 import ai.emailclaw.emailclaw.service.plan.PlanHintCache;
@@ -174,7 +175,8 @@ public final class ApplicationBootstrap {
             EmailclawSkillCuratorService skillCuratorService,
             CuratedMemoryStore curatedMemoryStore,
             MemoryCuratorService memoryCuratorService,
-            MemoAutoSync memoAutoSync) {}
+            MemoAutoSync memoAutoSync,
+            ModelRoutingService modelRoutingService) {}
 
     /**
      * Execute the complete core application initialization and assembly process.
@@ -259,6 +261,8 @@ public final class ApplicationBootstrap {
         // 3. Instantiate core service layer objects, and perform dependency injection (DI)
         LOGGER.fine("Loading service layer components...");
         ProviderService providerService = new ProviderService(repository);
+        ModelRoutingService modelRoutingService =
+                new ModelRoutingService(repository, providerService);
         AgentService agentService = new AgentService(repository);
         ai.emailclaw.emailclaw.ui.plugin.PluginUIFactory.setAgentService(agentService);
         ProjectService projectService = new ProjectService(repository);
@@ -269,7 +273,7 @@ public final class ApplicationBootstrap {
         CuratedMemoryStore curatedMemoryStore = new CuratedMemoryStore(repository);
         Fts5SearchService fts5SearchService = new Fts5SearchService(databaseManager);
         DialecticUserModelingService dialecticUserModelingService =
-                new DialecticUserModelingService(databaseManager, repository);
+                new DialecticUserModelingService(databaseManager, repository, modelRoutingService);
         ToolRuntimeContext toolRuntimeContext =
                 new ToolRuntimeContext(
                         repository,
@@ -281,7 +285,8 @@ public final class ApplicationBootstrap {
                         memoryService,
                         fts5SearchService,
                         dialecticUserModelingService,
-                        curatedMemoryStore);
+                        curatedMemoryStore,
+                        modelRoutingService);
         PluginRegistry pluginRegistry = new PluginRegistry();
         McpService mcpService = new McpService(repository);
 
@@ -365,7 +370,8 @@ public final class ApplicationBootstrap {
                         sqliteMemoryRepository,
                         curatedMemoryStore,
                         dialecticUserModelingService,
-                        providerService);
+                        providerService,
+                        modelRoutingService);
         List<String> allAgentIds = agentService.list().stream().map(a -> a.getId()).toList();
         ProactiveMemoryTrigger proactiveTrigger =
                 new ProactiveMemoryTrigger(memoryService, messageBusService, projectService);
@@ -400,7 +406,8 @@ public final class ApplicationBootstrap {
                         planToHintMiddleware,
                         memoryRecallMiddleware,
                         chatSessionRepository,
-                        emailclawArtifactDeliveryTarget);
+                        emailclawArtifactDeliveryTarget,
+                        modelRoutingService);
         ChatService chatService =
                 new ChatService(
                         repository,
@@ -408,12 +415,16 @@ public final class ApplicationBootstrap {
                         providerService,
                         toolRuntimeContext,
                         governanceService,
-                        agentRuntimeDispatcher);
+                        agentRuntimeDispatcher,
+                        modelRoutingService);
         ExperienceReflectionService experienceReflectionService =
-                new ExperienceReflectionService(repository, skillService);
+                new ExperienceReflectionService(repository, skillService, modelRoutingService);
         EmailclawSkillCuratorService skillCuratorService =
                 new EmailclawSkillCuratorService(
-                        repository, providerService, experienceReflectionService);
+                        repository,
+                        providerService,
+                        experienceReflectionService,
+                        modelRoutingService);
         MessagePipeline messagePipeline =
                 new MessagePipeline(
                         repository,
@@ -429,7 +440,8 @@ public final class ApplicationBootstrap {
                         chatService,
                         fts5SearchService,
                         experienceReflectionService,
-                        dialecticUserModelingService);
+                        dialecticUserModelingService,
+                        modelRoutingService);
         chatService.setMessagePipeline(messagePipeline);
         // Other modular services
         ChannelService channelService = new ChannelService(repository, pluginRegistry);
@@ -490,7 +502,8 @@ public final class ApplicationBootstrap {
                 skillCuratorService,
                 curatedMemoryStore,
                 memoryCuratorService,
-                memoAutoSync);
+                memoAutoSync,
+                modelRoutingService);
     }
 
     /**

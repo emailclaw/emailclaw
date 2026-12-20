@@ -21,6 +21,9 @@ import java.util.Objects;
  * @param sessionId the optional target session identifier
  * @param quiet whether to suppress terminal headers and banners in RUN mode
  * @param jsonOutput whether to output structured JSON in RUN mode
+ * @param executionMode optional execution mode override ({@code single} or {@code orchestrator})
+ * @param orchestratorModel optional {@code provider/model} override for Orchestrator planner
+ * @param executorModel optional {@code provider/model} override for Orchestrator executor
  */
 public record CliOptions(
         Mode mode,
@@ -28,7 +31,10 @@ public record CliOptions(
         String agentId,
         String sessionId,
         boolean quiet,
-        boolean jsonOutput) {
+        boolean jsonOutput,
+        String executionMode,
+        String orchestratorModel,
+        String executorModel) {
 
     /**
      * Enumeration of CLI execution modes.
@@ -44,6 +50,17 @@ public record CliOptions(
         Objects.requireNonNull(mode, "mode must not be null");
     }
 
+    /** Backward-compatible 6-argument constructor. */
+    public CliOptions(
+            Mode mode,
+            String prompt,
+            String agentId,
+            String sessionId,
+            boolean quiet,
+            boolean jsonOutput) {
+        this(mode, prompt, agentId, sessionId, quiet, jsonOutput, null, null, null);
+    }
+
     /**
      * Parses the command-line argument array into a {@link CliOptions} record.
      *
@@ -57,6 +74,9 @@ public record CliOptions(
         String sessionId = null;
         boolean quiet = false;
         boolean jsonOutput = false;
+        String executionMode = null;
+        String orchestratorModel = null;
+        String executorModel = null;
 
         if (args != null) {
             for (int i = 0; i < args.length; i++) {
@@ -109,6 +129,24 @@ public record CliOptions(
                     jsonOutput = true;
                     continue;
                 }
+                if ("--mode".equalsIgnoreCase(arg) || "--execution-mode".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.length) {
+                        executionMode = args[++i];
+                    }
+                    continue;
+                }
+                if ("--orchestrator-model".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.length) {
+                        orchestratorModel = args[++i];
+                    }
+                    continue;
+                }
+                if ("--executor-model".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.length) {
+                        executorModel = args[++i];
+                    }
+                    continue;
+                }
                 if ("cli".equalsIgnoreCase(arg)
                         || "--cli".equalsIgnoreCase(arg)
                         || "-c".equalsIgnoreCase(arg)) {
@@ -122,6 +160,15 @@ public record CliOptions(
             }
         }
 
-        return new CliOptions(mode, prompt, agentId, sessionId, quiet, jsonOutput);
+        return new CliOptions(
+                mode,
+                prompt,
+                agentId,
+                sessionId,
+                quiet,
+                jsonOutput,
+                executionMode,
+                orchestratorModel,
+                executorModel);
     }
 }

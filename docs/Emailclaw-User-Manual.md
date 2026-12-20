@@ -79,12 +79,62 @@ The build configuration will generate a shaded JAR and use `jpackage` to generat
 ## 3. First Launch and Model Configuration
 
 1. Launch the Emailclaw desktop application.
-2. Open **Providers**, and create a new Provider.
-3. Fill in the Provider name, Base URL, API Key, and add the model IDs allowed by this service provider.
-4. Open **Agents**, create or edit an Agent, select the main model, and write the system prompt and responsibilities.
-5. Set this Agent as the default Agent; email tasks will be received by the default Agent.
+2. Open **Settings / Models**, configure your model Providers (Base URL, API Key, and allowed model IDs), and select your **Default LLM**.
+3. Open **Settings / Agents** to inspect `Default Agent` (fresh installations start cleanly with `Default Agent`; you can also click **+ Create Agent** and optionally pick a preset **Template** such as `Planner`, `Executor`, `Reviewer`, or `Synthesizer`).
+4. Choose the Agent's primary model, optional fallback model, and **Execution Mode** (`INHERIT`, `SINGLE`, or `ORCHESTRATOR`), then write its system prompt and responsibilities.
+5. Set the Agent as the default Agent; email tasks will be received by the default Agent.
 
 If a fallback Provider/model is configured, the system can retry or fall back according to the Agent settings when the primary model call fails. Please do a simple test using the desktop chat first to confirm that the model credentials and network connection are correct.
+
+### 3.1 Dual-Model Orchestrator Configuration (Orchestrator Model + Executor Model)
+
+Emailclaw supports **Orchestrator Mode** as an orthogonal **Model / Execution Profile** across **Desktop, Email, CLI, and Cron**—pairing a larger, smarter **Orchestrator Model** (planning, design decisions, review, and artifact delivery) with a faster, cheaper **Executor Model** (codebase searches, file edits, builds, tests, and background curation) to achieve top-tier quality for fewer tokens.
+
+#### 1. Four-Tier Routing Precedence
+
+Every turn resolves its effective execution mode and model pair in strict priority order:
+
+| Priority | Scope | Where Configured | Persistence |
+| --- | --- | --- | --- |
+| **P1 (Highest)** | **Per-Call Override** | `emailclaw run --mode orchestrator --orchestrator-model ... --executor-model ...` | Single invocation |
+| **P2** | **Per-Conversation Override** | Chat model picker (**Use Orchestrator** checkbox) or CLI `/model orchestrator` / `/model single` | SQLite `chat_sessions` (never mutates `AgentInfo`) |
+| **P3** | **Per-Agent Binding** | **Settings / Agents** → `Execution Mode` + optional Orchestrator/Executor overrides | `~/emailclaw/.config/agents.json` |
+| **P4 (Default)** | **Global Orchestrator Settings** | **Settings / Models → Orchestrator Settings** | `~/emailclaw/.config/global-config.json` |
+
+> [!TIP]
+> **Graceful Degradation**: If Orchestrator Mode is requested but the configured `Executor Model` (and any `Executor Fallback`) is unavailable or its provider is not authorized, Emailclaw automatically degrades that turn to `SINGLE` mode with an informational hint instead of failing the request.
+
+#### 2. Configuring Orchestrator in the Desktop App
+
+- **Global Setup (`Settings / Models → Orchestrator Settings`)**:
+  1. Toggle **Enable Orchestrator by default** if you want all `INHERIT` agents/sessions to use Orchestrator Mode automatically.
+  2. Pick your **Orchestrator Model** (and optional reasoning **Effort**: `auto`, `low`, `medium`, or `high`).
+  3. Pick your **Executor Model**, or click **Auto-suggest fast model** to automatically select a ready fast/flash/mini model from your authorized providers.
+  4. Tune orchestration options as needed:
+     - **Delegation**: `STRICT` *(recommended default — answers pure Q&A and lightweight reads directly, while enforcing `executor` delegation for all file edits and shell/build/test commands across all model families)* or `ADAPTIVE` *(retains mutating tools on Orchestrator and lets the model decide when to delegate)*.
+     - **Engine**: `SUBAGENT_DELEGATION` *(default, cross-provider safe)* or `IN_SESSION_PHASE_SWITCH` *(same-protocol-family single-stream engine)*.
+     - **Escalate after failures** (`1–5`, default `2`): consecutive Executor tool/command failures before tools are stripped and a structured diagnostic report is returned to the Orchestrator.
+     - **Max parallel** (`1–6`, default `3`): concurrency cap on parallel `agent_spawn` worker calls.
+     - **Route compaction & background curation to Executor Model** *(checked by default)*: automatically offloads conversation compaction, Layer 2 memory curation (`MemoryCuratorService`), Layer 3 dialectic user modeling (`DialecticUserModelingService` & `query_user_model`), skill curation (`EmailclawSkillCuratorService`), and post-turn experience reflection (`ExperienceReflectionService`) to the low-cost Executor Model.
+  5. Click **Save Orchestrator Settings** (or **Enable for Current Agent** to immediately enable `ORCHESTRATOR` mode on the active Agent).
+- **Per-Conversation Toggle (`ChatView` Model Picker)**:
+  - Open the model button in the Chat toolbar. The pinned top **Orchestrator** card displays the active `Planner -> Executor` pair, a **Use Orchestrator** checkbox, and an **Orchestrator Settings** button.
+  - Checking **Use Orchestrator** and clicking **OK** enables Orchestrator Mode for the **current conversation only** (without altering the Agent's default model or other sessions). Clicking any single model in the **FREE** / **PRO** list automatically unchecks **Use Orchestrator** and switches that conversation to single-model mode.
+  - To change the global Orchestrator or Executor models, click **Orchestrator Settings** in the same card.
+- **Per-Agent Binding (`Settings / Agents`)**:
+  - Edit any Agent to set **Execution Mode** (`INHERIT`, `SINGLE`, or `ORCHESTRATOR`) and optional per-agent Orchestrator/Executor model overrides.
+
+#### 3. Execution Engines & Guardrails
+
+| Engine | Best For | How It Works | Safety & Compatibility |
+| --- | --- | --- | --- |
+| **`SUBAGENT_DELEGATION`** *(Default)* | Cross-provider pairs (e.g., Gemini/Claude Planner + DeepSeek/Flash Executor) & long tasks | Orchestrator delegates to isolated leaf `executor` and strictly read-only `explorer` subagents (overrides built-in `general-purpose`). | Full `PathPolicy` & toolkit reconciliation on every worker; leaf subagents cannot spawn nested agents or call `deliver_artifact`; `CTX_FORCE_SYNC` guarantees email/cron turns wait for all workers before replying. |
+| **`IN_SESSION_PHASE_SWITCH`** *(Optional)* | Same-protocol-family pairs (e.g., Gemini Pro + Gemini Flash, OpenAI Pro + Mini, DashScope Max + Flash) | Switches models inside a single conversation stream (`PLANNING → EXECUTING → ESCALATED / REVIEWING`) with zero subagent cold-start. | Enforces same-protocol-family validation (auto-falls back to `SUBAGENT_DELEGATION` across vendors), strips cross-model `ThinkingBlock` signatures, pins `PlanMode` to Orchestrator, and aligns compaction window to `min(orchestratorWindow, executorWindow) - 20k`. |
+
+#### 4. Subagent Stage Cards & Token Savings Analytics
+
+- **Collapsible Stage Cards (`ChatView`)**: During Orchestrator runs, contiguous subagent thinking and tool-call blocks are grouped into default-collapsed stage cards showing the worker badge (`⚡ executor` or `🔍 explorer`), model pill, tool-call count, and status (`✓ Done` or `⚠ Review`). Click any card to inspect nested tool calls and file diffs without cluttering the main conversation.
+- **Role-Attributed Token Dashboard (`Settings / Token Usage`)**: Every model call is attributed to its real `(providerId, modelId, modelRole)` (`orchestrator`, `executor`, `explorer`, or `single`) in SQLite. The **Orchestrator Efficiency & Token Offload** card summarizes Orchestrator vs. Executor/Explorer token share, worker offload percentage, and conservative estimated flagship cost savings alongside role-tagged trend lines.
 
 ## 4. Configuring the Emailclaw Channel
 
@@ -230,6 +280,8 @@ When an Agent is about to execute a sensitive tool call, Emailclaw can send an a
 - The approval code itself will not be sent to the model as a regular question, so it will not pollute the task context.
 
 For initial deployment, it is recommended to set the Agent's permission mode to `default` or `explore`. Only after fully understanding the tool behavior should you consider `accept_edits` or higher permissions; do not use `bypass` for untrusted email inputs.
+
+In **Orchestrator Mode** under `default` or `accept_edits` permissions, guarded tool calls triggered inside an `executor` subagent never deadlock in background confirmation: Emailclaw's `SubagentApprovalEscalationMiddleware` intercepts unapproved `ASK` actions, returns an `[APPROVAL_REQUIRED]` report to the parent Orchestrator, and lets the parent invoke the guarded action on the main session—triggering the native 4-digit email approval flow (or Desktop approval dialog) and persisting approved `ALLOW` rules for subsequent subagent steps.
 
 ## 7. Projects, Files, and Automation
 
@@ -622,6 +674,9 @@ Options:
   -p, --prompt <text>             Specify the prompt text to execute
   -a, --agent <id>                Target specific agent ID
   -s, --session <id>              Resume or attach to an existing session ID
+  --mode <single|orchestrator>    Override execution mode for this run
+  --orchestrator-model <p/m>      Override Orchestrator (planner) model for this run
+  --executor-model <p/m>          Override Executor (worker) model for this run
   -q, --quiet                     Suppress headers and decorations in run mode
   --json                          Output response events as structured JSON
   -h, --help                      Show help and usage message
@@ -667,7 +722,11 @@ The CLI includes a built-in slash command interpreter. Commands are intercepted 
 | `/agent list` | None | Lists all configured agents and highlights the active one |
 | `/agent switch` | `<agentId>` | Switches the current default agent |
 | `/model list` (or `/model`) | None | Lists all configured providers as `providerId (providerName)` and their models |
+| `/model status` | None | Displays active execution mode, Orchestrator/Executor model pair, engine strategy, and precedence source |
 | `/model switch` | `<modelId>` or `<providerId>/<modelId>` or `<providerId>:<modelId>` | Switches model (and provider if qualified or auto-resolved) for current agent |
+| `/model orchestrator` | `[<planner>] [<executor>]` or `settings` / `set-planner` / `set-executor` / `set-engine` | Enables Orchestrator mode for current session (with optional model overrides) or updates global Orchestrator settings |
+| `/model single` | `[<providerId>/<modelId>]` | Switches current session to single-model mode (session-scoped) |
+| `/model inherit` | None | Clears current session model overrides to inherit Agent/Global defaults |
 | `/skills` | None | Inspects workspace-specific and shared pool skills |
 | `/plan` | None | Displays current plan, overall goal, and subtask execution status |
 | `/history` | `[count]` | Displays the last `n` messages from the active session (default: 5) |
@@ -741,7 +800,33 @@ Alternatively, specify the target provider and model using a colon `:` delimiter
 Both Variant B (`provider/model`) and Variant C (`provider:model`) follow the same rigorous validation and atomic configuration persistence.
 
 ##### 3. Tab Autocompletion for Models
-Pressing <kbd>Tab</kbd> after `/model switch ` dynamically inspects all configured providers and models in real time, offering both qualified (`providerId/modelId`) and plain (`modelId`) suggestions with provider details in the description column.
+Pressing <kbd>Tab</kbd> after `/model switch `, `/model orchestrator `, or `/model single ` dynamically inspects all configured providers and models in real time, offering Orchestrator subcommands (`settings`, `set-planner`, `set-executor`, `set-engine`) alongside both qualified (`providerId/modelId`) and plain (`modelId`) model suggestions.
+
+#### 10.3.2 Managing Dual-Model Orchestrator Mode in CLI
+
+Use the `/model` subcommands inside `emailclaw cli` to toggle Orchestrator Mode per session or update global defaults without editing JSON manually:
+
+```bash
+# Inspect active mode, resolved Planner/Executor models, engine strategy, and override source
+/model status
+
+# Enable Orchestrator Mode for the current session (inheriting global/agent pair)
+/model orchestrator
+
+# Enable Orchestrator Mode for the current session with a custom Planner (and optional Executor)
+/model orchestrator gemini/gemini-3.1-pro-preview
+/model orchestrator gemini/gemini-3.1-pro-preview deepseek/deepseek-chat
+
+# Switch the current session back to single-model mode or clear session overrides
+/model single gemini/gemini-3-flash-preview
+/model inherit
+
+# View or update global Orchestrator Settings
+/model orchestrator settings
+/model orchestrator set-planner gemini/gemini-3.1-pro-preview
+/model orchestrator set-executor gemini/gemini-3-flash-preview
+/model orchestrator set-engine subagent      # or: in-session
+```
 
 ---
 
@@ -799,6 +884,12 @@ SUMMARY=$(emailclaw run "Extract bullet points from notes.txt" --quiet)
 
 # 3. Structured JSON mode: Emit raw ChatMessagePart events for downstream JSON parsers (jq)
 emailclaw run "List current project status" --json | jq '.[-1].text'
+
+# 4. Dual-Model Orchestrator mode: Override planner & executor models for a single batch run
+emailclaw run --mode orchestrator \
+  --orchestrator-model gemini/gemini-3.1-pro-preview \
+  --executor-model gemini/gemini-3-flash-preview \
+  "Inspect failing unit tests, apply minimal fixes, and verify the Maven build"
 ```
 
 ---
@@ -850,6 +941,14 @@ Inactive skills retired by the background Curator are moved to `<workspace>/skil
 ### Can I use Emailclaw on remote servers or inside Docker containers without a desktop interface?
 
 Yes! Emailclaw supports running as an unattended background service via `emailclaw service` (or registered as a systemd user daemon), or operating interactively in the terminal via `emailclaw cli`. You can also trigger one-off script runs with `emailclaw run "<prompt>"`. All sessions, workspaces, and configurations are shared under `~/emailclaw`.
+
+### When should I choose `SUBAGENT_DELEGATION` vs `IN_SESSION_PHASE_SWITCH` for Orchestrator Mode?
+
+Keep **`SUBAGENT_DELEGATION`** (the default) for most workloads: it isolates worker context to keep KV prompt caches clean, works across any combination of providers (such as a Gemini or Claude Planner paired with a DeepSeek or Flash Executor), and strictly separates read-only `explorer` and mutating `executor` workers. Choose **`IN_SESSION_PHASE_SWITCH`** only when both models belong to the **same protocol family** (for example, Gemini Pro + Gemini Flash) and you want zero subagent cold-start inside a single shared stream; if you configure cross-vendor providers with `IN_SESSION_PHASE_SWITCH`, Emailclaw automatically falls back to `SUBAGENT_DELEGATION` with an informational note.
+
+### Where did the pre-seeded `planner`, `executor`, `reviewer`, and `synthesizer` agents go on fresh installations?
+
+Because any Agent (including `Default Agent`) can now run in dual-model **Orchestrator Mode**, fresh installations start cleanly with only `Default Agent`. The 4 specialized role definitions (`Planner`, `Executor`, `Reviewer`, `Synthesizer`) are available as built-in presets in **Settings / Agents → + Create Agent → Template**. Existing installations with a persisted `agents.json` retain all of their existing agents completely untouched.
 
 ## 12. Security Checklist
 

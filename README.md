@@ -62,6 +62,7 @@ This makes Emailclaw especially suitable for email lovers and those who need to 
 - **Subject-level Project Isolation**: New Subject, New Project; TaskId binds email threads, session history, and project directories.
 - **Local-first**: Configurations, projects, sessions, attachments, workspaces, logs, and plugins are saved on machines you control.
 - **Controlled Agent Actions**: Models, tools, Skills, MCP, cron jobs, and plugins can be composed; high-risk tool calls can be approved via a 4-digit confirmation code in email.
+- **Dual-Model Orchestrator (`Orchestrator Model` + `Executor Model`)**: Pairs a larger, smarter planning/review model with a faster, cheaper execution model as an orthogonal execution profile across Email, Desktop, CLI, and Cron—supporting isolated `SUBAGENT_DELEGATION` (default, cross-provider safe) and opt-in same-family `IN_SESSION_PHASE_SWITCH`, automatic failure & HITL escalation, background auxiliary offload, collapsible stage cards, and role-attributed Token savings analytics.
 - **Rich Terminal Experience (JLine 4.5.0 CLI)**: Full-featured interactive REPL and automation batch runner (`emailclaw cli`, `emailclaw run "<prompt>"`). Engineered on JLine 4.5.0 with real-time thinking/tool-call streaming, slash commands (`/session`, `/agent`, `/model`, `/skills`, `/plan`), tab autocompletion, syntax highlighting, persistent command history (`~/emailclaw/.cli-history`), isolated JUL runtime logging, and interactive Human-in-the-Loop (HITL) tool execution approval.
 - **Suitable for Long-running**: Supports Linux headless service mode, boot startup, Cron automation, and log troubleshooting.
 - **Universal Bridge to Top AI CLIs**: Uses everyday email as a zero-friction bridge (no extra mobile or desktop apps required) to orchestrate and drive cutting-edge AI coding and agent CLI tools, including **Google Antigravity CLI (`agy`)**, **Anthropic Claude Code CLI (`claude`)**, **OpenAI Codex CLI (`codex`)**, and **OpenCode CLI (`opencode`)**.
@@ -128,9 +129,10 @@ The release process builds desktop installation packages for the following platf
 
 After launching the desktop application:
 
-1. In **Providers**, add the Base URL, API Key, and model ID of the model service.
-2. In **Agents**, create or select a default Agent, and choose the model and system prompt.
-3. It is recommended to send a simple message in local chat first to verify the model credentials and network availability.
+1. In **Settings / Models**, configure your model Providers (Base URL, API Key, and model IDs) and set the **Default LLM**.
+2. *(Optional)* In the **Orchestrator Settings** card under **Settings / Models**, configure a flagship **Orchestrator Model** (planning, design decisions, and review) and a fast **Executor Model** (searches, edits, builds, tests, and background curation), or toggle **Use Orchestrator** per conversation directly from the Chat model picker.
+3. In **Agents**, select `Default Agent` (or create a custom Agent from scratch or from built-in role templates) and verify its model / execution mode.
+4. It is recommended to send a simple message in local chat first to verify the model credentials and network availability.
 
 ### 3. Configure Emailclaw Channel
 
@@ -255,11 +257,17 @@ cat incident-report.log | emailclaw run -p "Analyze this log and identify root c
 
 # Emit structured event outputs for downstream programmatic consumers
 emailclaw run "Extract table data from PDF" --json
+
+# Run a complex task using dual-model Orchestrator mode (Planner + fast Executor)
+emailclaw run --mode orchestrator \
+  --orchestrator-model gemini/gemini-3.1-pro-preview \
+  --executor-model gemini/gemini-3-flash-preview \
+  "Analyze build failures and fix unit tests"
 ```
 
 ### Key CLI Features:
 - **Full Terminal Ergonomics**: Persistent command history stored in `~/emailclaw/.cli-history/history` with duplicate suppression, readline shortcuts, and expansion safety for prompt characters like `!`.
-- **Slash Commands & Multi-Provider Model Switching**: Tab completion and syntax highlighting for `/help`, `/session` (list, new, switch), `/agent` (list, switch), `/model` (lists all configured providers as `providerId (providerName)` and their models), `/model switch` (supports plain `<modelId>`, `<providerId>/<modelId>`, or `<providerId>:<modelId>` with automatic provider resolution), `/skills`, `/plan`, `/history`, `/compact`, `/clear`, and `/exit`.
+- **Slash Commands, Multi-Provider & Orchestrator Switching**: Tab completion and syntax highlighting for `/help`, `/session` (list, new, switch), `/agent` (list, switch), `/model` (lists all configured providers as `providerId (providerName)` and their models), `/model status`, `/model switch` (`<modelId>`, `<providerId>/<modelId>`, or `<providerId>:<modelId>`), `/model orchestrator` (enable per-session Orchestrator or configure global `set-planner` / `set-executor` / `set-engine`), `/model single`, `/model inherit`, `/skills`, `/plan`, `/history`, `/compact`, `/clear`, and `/exit`.
 - **Live Stream Visualization**: Real-time rendering of model thinking blocks (`💭 Thinking`), tool execution cards (`🛠️ Tool Execution`), tool result summaries (`✔️ Tool Result`), and color-coded error/hint badges.
 - **Human-in-the-Loop (HITL) Security Gate**: Interactive terminal prompt for security-sensitive operations with options to `[Y] Approve Once`, `[A] Always Allow Tool`, or `[N] Reject`.
 - **Clean Log Isolation**: Background engine logs from `java.util.logging` are automatically redirected to `~/emailclaw/logs/cli-runtime.log`, keeping the terminal UI pristine.
@@ -358,6 +366,33 @@ Traditional AI agents rely on static, frozen configuration files and prompt list
    - Continuously resolves observations through Hegelian dialectics (`Thesis → Antithesis → Synthesis`), maintaining dynamic `USER.md` (user preferences and behavioral traits) and `PROFILE.md` (agent interaction contract) files injected as prompt-cached context snapshots.
 7. **Interactive UI Visualization & 1-Click Restore (`SkillsView`)**:
    - Visualizes live skill states with color-coded badges (`ACTIVE`, `STALE`, `ARCHIVED`, `DRAFT`), displays usage counters (`Uses: X · Views: Y · Patches: Z`), offers instant state filtering, and provides a 1-click **Restore** button to seamlessly recover archived skills back into active service.
+
+## Dual-Model Orchestrator (High Quality for Fewer Tokens)
+
+Emailclaw introduces **Orchestrator** as an orthogonal **Model / Execution Profile layer** (inspired by Google Antigravity's Orchestrator Settings) rather than a separate fixed system agent, so any Agent (`Default Agent` or custom agents) across **Email, Desktop, CLI, and Cron** can pair a top-tier reasoning model with a faster, cheaper worker model while preserving unified Hermes cognitive memory and project isolation:
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                Emailclaw Dual-Model Orchestrator Execution                   │
+│                                                                              │
+│  4-Tier Precedence: CLI/Call > Conversation Session > Agent > Global Default │
+│                                                                              │
+│  Orchestrator Model (Planner / Architect / Reviewer)                         │
+│    ├── Plans work, makes design decisions, reviews outputs, delivers files   │
+│    ├── Delegates heavy loops ──► Executor Model (fast, low-cost worker)      │
+│    │     • explorer (read-only)   • executor (edits, shell, builds, tests)   │
+│    │     • failure circuit breaker (auto-escalates after N failures)         │
+│    │     • HITL approval escalation (Desktop dialog & Email 4-digit code)    │
+│    └── Offloads compaction, memory/skill curation & reflection to Executor   │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Global, Agent, Session, and CLI Controls**: Configure global defaults in **Settings / Models → Orchestrator Settings** (with 1-click **Auto-suggest fast model**); toggle **Use Orchestrator** per conversation from the Chat model menu without mutating Agent defaults (persisted per session in SQLite); or pass `--mode orchestrator` in `emailclaw run` and `/model orchestrator` in `emailclaw cli`.
+- **Two Execution Engines**:
+  - `SUBAGENT_DELEGATION` *(default, recommended)*: Runs isolated leaf `executor` / `explorer` subagents with full workspace `PathPolicy` reconciliation and cross-provider compatibility (e.g., Anthropic/Gemini Planner + DeepSeek/Flash Executor).
+  - `IN_SESSION_PHASE_SWITCH` *(optional)*: Switches models inside a single conversation stream (`PLANNING → EXECUTING → ESCALATED / REVIEWING`) with cross-model `ThinkingBlock` sanitization, aligned compaction windows, and automatic fallback to `SUBAGENT_DELEGATION` for cross-protocol-family pairs.
+- **Role-Attributed Observability & Cost Analytics**: Tracks real token usage per `(providerId, modelId, modelRole)` (`orchestrator`, `executor`, `explorer`, `single`), renders default-collapsed subagent stage cards in Desktop Chat (`⚡ executor` / `🔍 explorer` with model pill and tool-call count), and displays an **Orchestrator Efficiency & Token Offload** dashboard in **Settings / Token Usage**.
+- **Clean Fresh Installs with Role Templates**: Fresh installations initialize cleanly with `Default Agent`, while the legacy role presets (`Planner`, `Executor`, `Reviewer`, `Synthesizer`) remain available as 1-click templates in **Settings / Agents → + Create Agent** (existing users' persisted agents are preserved untouched).
 
 ## Documentation
 

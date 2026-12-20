@@ -11,6 +11,7 @@
 package ai.emailclaw.emailclaw.service;
 
 import ai.emailclaw.emailclaw.model.ChatMessagePart;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelAttributionMiddleware;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AllToolsDeniedEvent;
@@ -37,7 +38,9 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.util.JsonUtils;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
@@ -127,6 +130,55 @@ final class StreamingEventHandler {
     /** Whether at least one ModelCallEndEvent was observed. */
     private boolean hasModelUsage = false;
 
+    /** Per-model usage attribution key. */
+    record ModelUsageKey(String providerId, String modelId, String role) {}
+
+    /** Immutable per-model token usage totals accumulated during this turn. */
+    record ModelUsageTotals(
+            long inputTokens,
+            long outputTokens,
+            long cachedTokens,
+            long cacheCreationTokens,
+            long reasoningTokens,
+            long toolUsePromptTokens) {}
+
+    private static final class MutableUsageBucket {
+        long inputTokens;
+        long outputTokens;
+        long cachedTokens;
+        long cacheCreationTokens;
+        long reasoningTokens;
+        long toolUsePromptTokens;
+
+        void add(ChatUsage usage) {
+            inputTokens += usage.getInputTokens();
+            outputTokens += usage.getOutputTokens();
+            cachedTokens += usage.getCachedTokens();
+            cacheCreationTokens += usage.getCacheCreationTokens();
+            reasoningTokens += usage.getReasoningTokens();
+            toolUsePromptTokens += usage.getToolUsePromptTokens();
+        }
+
+        ModelUsageTotals snapshot() {
+            return new ModelUsageTotals(
+                    inputTokens,
+                    outputTokens,
+                    cachedTokens,
+                    cacheCreationTokens,
+                    reasoningTokens,
+                    toolUsePromptTokens);
+        }
+    }
+
+    /** Optional configured Executor Model ID for labeling Orchestrator subagent headers. */
+    private final String executorModelId;
+
+    /** Observed model IDs per subagent name from forwarded ModelCallEndEvent metadata. */
+    private final Map<String, String> observedSubagentModels = new HashMap<>();
+
+    /** Per-model usage breakdown supporting multi-model Orchestrator turns. */
+    private final Map<ModelUsageKey, MutableUsageBucket> usageByModel = new LinkedHashMap<>();
+
     /**
      * Constructs streaming event handler.
      *
@@ -169,6 +221,34 @@ final class StreamingEventHandler {
             String channel,
             String userId,
             Map<String, Object> route) {
+        this(
+                approvalTracker,
+                callback,
+                agentId,
+                sessionId,
+                providerId,
+                modelId,
+                channel,
+                userId,
+                route,
+                null);
+    }
+
+    /**
+     * Constructs streaming event handler with channel, routing context, and optional Executor Model
+     * label for Orchestrator subagent visualization.
+     */
+    StreamingEventHandler(
+            PendingApprovalTracker approvalTracker,
+            ai.emailclaw.emailclaw.service.StreamCallback callback,
+            String agentId,
+            String sessionId,
+            String providerId,
+            String modelId,
+            String channel,
+            String userId,
+            Map<String, Object> route,
+            String executorModelId) {
         this.approvalTracker = approvalTracker;
         this.callback = callback;
         this.agentId = agentId;
@@ -178,6 +258,7 @@ final class StreamingEventHandler {
         this.channel = channel;
         this.userId = userId;
         this.route = route != null ? route : Map.of();
+        this.executorModelId = executorModelId == null ? "" : executorModelId.trim();
         this.finalParts = new ArrayList<>();
         this.toolCallNameCache = new HashMap<>();
         this.replacementWarned = new boolean[] {false};
@@ -253,6 +334,16 @@ final class StreamingEventHandler {
      */
     boolean hasModelUsage() {
         return hasModelUsage;
+    }
+
+    /**
+     * Returns an immutable per-model usage breakdown accumulated across all model calls (parent
+     * Orchestrator and forwarded child subagents) in this turn.
+     */
+    Map<ModelUsageKey, ModelUsageTotals> getUsageByModel() {
+        Map<ModelUsageKey, ModelUsageTotals> result = new LinkedHashMap<>();
+        usageByModel.forEach((k, v) -> result.put(k, v.snapshot()));
+        return Collections.unmodifiableMap(result);
     }
 
     /**
@@ -517,12 +608,44 @@ final class StreamingEventHandler {
             totalReasoningTokens += usage.getReasoningTokens();
             totalToolUsePromptTokens += usage.getToolUsePromptTokens();
             hasModelUsage = true;
+
+            String resolvedProvider =
+                    extractStringMetadata(mce, ModelAttributionMiddleware.META_PROVIDER_ID);
+            if (resolvedProvider.isBlank()) {
+                resolvedProvider = providerId != null ? providerId : "";
+            }
+            String resolvedModel =
+                    extractStringMetadata(mce, ModelAttributionMiddleware.META_MODEL_ID);
+            if (resolvedModel.isBlank()) {
+                resolvedModel = modelId != null ? modelId : "";
+            }
+            String resolvedRole =
+                    extractStringMetadata(mce, ModelAttributionMiddleware.META_MODEL_ROLE);
+            String subSource = extractSubagentName(mce);
+            if (subSource != null && !subSource.isBlank() && !resolvedModel.isBlank()) {
+                observedSubagentModels.put(subSource, resolvedModel);
+            }
+            if (resolvedRole.isBlank()) {
+                resolvedRole =
+                        (subSource != null && !subSource.isBlank())
+                                ? subSource
+                                : ModelAttributionMiddleware.ROLE_SINGLE;
+            }
+            usageByModel
+                    .computeIfAbsent(
+                            new ModelUsageKey(resolvedProvider, resolvedModel, resolvedRole),
+                            ignored -> new MutableUsageBucket())
+                    .add(usage);
+
             LOGGER.log(
                     Level.FINE,
-                    "Model call ended for session {0}: input={1}, output={2}, cached={3},"
-                            + " cacheCreation={4}, reasoning={5}, toolUsePrompt={6}",
+                    "Model call ended for session {0} [{1}/{2} role={3}]: input={4}, output={5},"
+                            + " cached={6}, cacheCreation={7}, reasoning={8}, toolUsePrompt={9}",
                     new Object[] {
                         sessionId,
+                        resolvedProvider,
+                        resolvedModel,
+                        resolvedRole,
                         usage.getInputTokens(),
                         usage.getOutputTokens(),
                         usage.getCachedTokens(),
@@ -531,6 +654,14 @@ final class StreamingEventHandler {
                         usage.getToolUsePromptTokens()
                     });
         }
+    }
+
+    private static String extractStringMetadata(AgentEvent event, String key) {
+        if (event == null || event.getMetadata() == null || key == null) {
+            return "";
+        }
+        Object value = event.getMetadata().get(key);
+        return value instanceof String s ? s.trim() : "";
     }
 
     /**
@@ -667,11 +798,27 @@ final class StreamingEventHandler {
      * @param subagentName Subagent name, if originating from a subagent
      * @return Formatted title
      */
+    private String formatSubagentHeader(String subagentName) {
+        String subModel = observedSubagentModels.get(subagentName);
+        if ((subModel == null || subModel.isBlank()) && !executorModelId.isBlank()) {
+            String lower = subagentName.toLowerCase();
+            if (lower.startsWith("executor")
+                    || lower.startsWith("explorer")
+                    || lower.startsWith("general-purpose")) {
+                subModel = executorModelId;
+            }
+        }
+        if (subModel != null && !subModel.isBlank()) {
+            return "[Subagent: " + subagentName + " · " + subModel + "]";
+        }
+        return "[Subagent: " + subagentName + "]";
+    }
+
     private String toolBlockTitle(String prefix, String toolName, String subagentName) {
         String safeName = toolName == null || toolName.isBlank() ? "unknown" : toolName;
         String base = prefix + ": " + safeName;
         if (subagentName != null && !subagentName.isBlank()) {
-            return "[Subagent: " + subagentName + "] " + base;
+            return formatSubagentHeader(subagentName) + " " + base;
         }
         return base;
     }
@@ -695,7 +842,7 @@ final class StreamingEventHandler {
      */
     private String thinkingBlockTitle(String subagentName) {
         if (subagentName != null && !subagentName.isBlank()) {
-            return "[Subagent: " + subagentName + "] THINKING";
+            return formatSubagentHeader(subagentName) + " THINKING";
         }
         return "THINKING";
     }
@@ -708,7 +855,7 @@ final class StreamingEventHandler {
      */
     private String textBlockTitle(String subagentName) {
         if (subagentName != null && !subagentName.isBlank()) {
-            return "[Subagent: " + subagentName + "]";
+            return formatSubagentHeader(subagentName);
         }
         return "";
     }

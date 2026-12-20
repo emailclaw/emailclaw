@@ -560,6 +560,10 @@ public class ConfigManager {
             java.util.Collections.sort(allSkillNames);
         }
         LOGGER.info("allSkillNames.size===" + allSkillNames.size());
+        // Fresh installations start cleanly with Default Agent; dual-model Orchestrator Mode is
+        // configured directly at the Model/Execution Profile layer, while the legacy role agents
+        // (planner, executor, reviewer, synthesizer) remain available as opt-in creation templates
+        // via AgentTemplateCatalog. Existing users' agents.json entries are preserved untouched.
         List<AgentInfo> agents = new ArrayList<>();
         AgentInfo defaultAgent = new AgentInfo();
         defaultAgent.setId(AgentIds.DEFAULT);
@@ -568,51 +572,6 @@ public class ConfigManager {
         defaultAgent.setWorkspacePath(paths.workspaceRoot.resolve(defaultAgent.getId()).toString());
         defaultAgent.getSkillNames().addAll(allSkillNames);
         agents.add(defaultAgent);
-
-        AgentInfo planner = new AgentInfo();
-        planner.setId("planner");
-        planner.setName("Planner");
-        planner.setDescription(
-                "The brain of the system. Receives raw fuzzy instructions from users, breaks them"
-                    + " down into ordered sub-tasks, and decides which specific Agent to dispatch"
-                    + " the tasks to.");
-        planner.setWorkspacePath(paths.workspaceRoot.resolve(planner.getId()).toString());
-        planner.getSkillNames().addAll(allSkillNames);
-        agents.add(planner);
-
-        AgentInfo executor = new AgentInfo();
-        executor.setId("executor");
-        executor.setName("Executor");
-        executor.setDescription(
-                "The hands and feet of the system. Responsible for executing specific actions. It"
-                    + " can call external tools (such as search engine API, execute local scripts,"
-                    + " query databases) to obtain real data or complete specific calculations.");
-        executor.setWorkspacePath(paths.workspaceRoot.resolve(executor.getId()).toString());
-        executor.getSkillNames().addAll(allSkillNames);
-        agents.add(executor);
-
-        AgentInfo reviewer = new AgentInfo();
-        reviewer.setId("reviewer");
-        reviewer.setName("Reviewer");
-        reviewer.setDescription(
-                "The system's quality inspector. Receives output from the executor and checks it"
-                    + " based on specific standards (such as code specs, factual accuracy, logical"
-                    + " coherence). If it does not meet the standards, it will return the task to"
-                    + " the executor for a retry.");
-        reviewer.setWorkspacePath(paths.workspaceRoot.resolve(reviewer.getId()).toString());
-        reviewer.getSkillNames().addAll(allSkillNames);
-        agents.add(reviewer);
-
-        AgentInfo synthesizer = new AgentInfo();
-        synthesizer.setId("synthesizer");
-        synthesizer.setName("Synthesizer");
-        synthesizer.setDescription(
-                "The system's external window. Collects fragmented results and review comments from"
-                    + " all previous links, integrates, typesets, and converts them into a final"
-                    + " response that meets the user's expected format.");
-        synthesizer.setWorkspacePath(paths.workspaceRoot.resolve(synthesizer.getId()).toString());
-        synthesizer.getSkillNames().addAll(allSkillNames);
-        agents.add(synthesizer);
 
         return agents;
     }

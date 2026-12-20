@@ -23,6 +23,10 @@ import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.TokenUsageRecord;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoAutoSync;
+import ai.emailclaw.emailclaw.service.orchestrator.ExecutionModelOverride;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.service.skill.ExperienceReflectionService;
@@ -51,6 +55,7 @@ import io.agentscope.harness.agent.bus.BusEntry;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.gateway.TurnBusyException;
 import io.agentscope.harness.agent.gateway.TurnLease;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -73,6 +78,12 @@ public class MessagePipeline {
      * reasoning. Absent defaults to {@code true}.
      */
     public static final String ROUTE_KEY_INCLUDE_CHAT_HISTORY = "includeChatHistory";
+
+    /**
+     * Optional route key carrying a P1 {@link ExecutionModelOverride} (e.g. from CLI flags or cron
+     * overrides).
+     */
+    public static final String ROUTE_KEY_EXECUTION_OVERRIDE = "executionModelOverride";
 
     private static final String AGENT_STATE_KEY = "agent_state";
 
@@ -115,6 +126,8 @@ public class MessagePipeline {
     private final ExperienceReflectionService experienceReflectionService;
 
     private final DialecticUserModelingService dialecticUserModelingService;
+
+    private final ModelRoutingService modelRoutingService;
 
     private final Map<String, AgentChatPending> pendingAgentChatReplies = new ConcurrentHashMap<>();
 
@@ -168,6 +181,40 @@ public class MessagePipeline {
             Fts5SearchService fts5SearchService,
             ExperienceReflectionService experienceReflectionService,
             DialecticUserModelingService dialecticUserModelingService) {
+        this(
+                repository,
+                agentService,
+                providerService,
+                governanceService,
+                agentRuntimeDispatcher,
+                chatSessionRepository,
+                toolRuntimeContext,
+                messageBusService,
+                memoAutoSync,
+                titleGenerator,
+                chatService,
+                fts5SearchService,
+                experienceReflectionService,
+                dialecticUserModelingService,
+                new ModelRoutingService(repository, providerService));
+    }
+
+    public MessagePipeline(
+            AppContext repository,
+            AgentService agentService,
+            ProviderService providerService,
+            GovernanceService governanceService,
+            AgentRuntimeDispatcher agentRuntimeDispatcher,
+            ChatSessionRepository chatSessionRepository,
+            ToolRuntimeContext toolRuntimeContext,
+            MessageBusService messageBusService,
+            MemoAutoSync memoAutoSync,
+            SessionTitleGenerator titleGenerator,
+            ChatService chatService,
+            Fts5SearchService fts5SearchService,
+            ExperienceReflectionService experienceReflectionService,
+            DialecticUserModelingService dialecticUserModelingService,
+            ModelRoutingService modelRoutingService) {
         this.repository = repository;
         this.agentService = agentService;
         this.providerService = providerService;
@@ -182,6 +229,10 @@ public class MessagePipeline {
         this.fts5SearchService = fts5SearchService;
         this.experienceReflectionService = experienceReflectionService;
         this.dialecticUserModelingService = dialecticUserModelingService;
+        this.modelRoutingService =
+                modelRoutingService != null
+                        ? modelRoutingService
+                        : new ModelRoutingService(repository, providerService);
     }
 
     /**
@@ -248,11 +299,35 @@ public class MessagePipeline {
         String completedText = "";
         boolean started = false;
         try {
+            ExecutionModelOverride callOverride = extractExecutionOverride(route);
+            ResolvedExecutionPlan executionPlan =
+                    modelRoutingService.resolve(
+                            agent, sessionInfo, provider, modelId, callOverride);
+            ProviderInfo effectiveProvider =
+                    executionPlan.primarySpec() != null
+                            ? executionPlan.primarySpec().provider()
+                            : provider;
+            String effectiveModelId =
+                    executionPlan.primarySpec() != null
+                            ? executionPlan.primarySpec().modelId()
+                            : modelId;
+
             LOGGER.log(
                     Level.INFO,
-                    "Large model invocation started: agent={0}, provider={1}, model={2},"
-                            + " session={3}",
-                    new Object[] {agent.getId(), provider.getId(), modelId, sessionInfo.getId()});
+                    "Large model invocation started: agent={0}, mode={1}, provider={2}, model={3},"
+                            + " executor={4}, session={5}",
+                    new Object[] {
+                        agent.getId(),
+                        executionPlan.effectiveMode(),
+                        effectiveProvider.getId(),
+                        effectiveModelId,
+                        executionPlan.isOrchestratorActive()
+                                ? executionPlan.executorSpec().providerId()
+                                        + "/"
+                                        + executionPlan.executorSpec().modelId()
+                                : "none",
+                        sessionInfo.getId()
+                    });
             toolRuntimeContext.currentAgent = agent;
             // Get previous history to determine if this is the first message
             List<Msg> history = chatService.loadHistory(agent.getId(), sessionInfo.getId());
@@ -291,14 +366,14 @@ public class MessagePipeline {
                                 + " session={1}",
                         new Object[] {agent.getId(), sessionInfo.getId()});
             }
+            ResolvedExecutionPlan activePlan = executionPlan;
             HarnessAgent reactAgent =
                     includeChatHistory
                             ? agentRuntimeDispatcher.buildAgent(
-                                    agent, provider, modelId, config, channel, sessionInfo.getId())
+                                    agent, activePlan, config, channel, sessionInfo.getId())
                             : agentRuntimeDispatcher.buildAgent(
                                     agent,
-                                    provider,
-                                    modelId,
+                                    activePlan,
                                     config,
                                     channel,
                                     sessionInfo.getId(),
@@ -313,25 +388,41 @@ public class MessagePipeline {
                                     effectivePrompt,
                                     attachmentPaths,
                                     agentRuntimeDispatcher.selectedModelSupportsImage(
-                                            provider, modelId),
+                                            effectiveProvider, effectiveModelId),
                                     agentRuntimeDispatcher.selectedModelSupportsVideo(
-                                            provider, modelId))
+                                            effectiveProvider, effectiveModelId))
                             : null;
             boolean hasError = false;
             // ── Initialize tracker components ──────────────────────────────────
             PendingApprovalTracker approvalTracker = new PendingApprovalTracker(governanceService);
             // Declare streaming event handler
+            String executorLabel =
+                    executionPlan.isOrchestratorActive() && executionPlan.executorSpec() != null
+                            ? executionPlan.executorSpec().modelId()
+                            : null;
             StreamingEventHandler eventHandler =
                     new StreamingEventHandler(
                             approvalTracker,
                             callback,
                             agent.getId(),
                             sessionInfo.getId(),
-                            provider.getId(),
-                            modelId,
+                            effectiveProvider.getId(),
+                            effectiveModelId,
                             channel,
                             sessionInfo.getUserId(),
-                            route);
+                            route,
+                            executorLabel);
+            if (executionPlan.hasDegradationHint()) {
+                emitPart(
+                        eventHandler.getFinalParts(),
+                        callback,
+                        ChatMessagePart.HINT,
+                        "HINT",
+                        "",
+                        "",
+                        "Warning: " + executionPlan.degradationHint(),
+                        true);
+            }
 
             agentService.markTaskStarted(agent.getId());
             chatService.markSessionRunning(sessionInfo.getId());
@@ -349,8 +440,8 @@ public class MessagePipeline {
                 int maxRetries = agent.getMaxRetries();
                 boolean success = false;
                 boolean usingFallback = false;
-                ProviderInfo activeProvider = provider;
-                String activeModelId = modelId;
+                ProviderInfo activeProvider = effectiveProvider;
+                String activeModelId = effectiveModelId;
 
                 while (attempts <= maxRetries && !success) {
                     try {
@@ -363,7 +454,24 @@ public class MessagePipeline {
                         RuntimeContext.Builder rcBuilder =
                                 RuntimeContext.builder()
                                         .userId(runtimeUserId)
-                                        .sessionId(runtimeSessionId);
+                                        .sessionId(runtimeSessionId)
+                                        .put(
+                                                EmailclawArtifactDeliveryTarget
+                                                        .CONTEXT_KEY_PARENT_SESSION_ID,
+                                                runtimeSessionId);
+                        if (activePlan.isOrchestratorActive()
+                                && (deliveryMode == DeliveryMode.FINAL
+                                        || ChannelIds.EMAILCLAW.equalsIgnoreCase(channel)
+                                        || "cron".equalsIgnoreCase(channel))) {
+                            rcBuilder.put(AgentSpawnTool.CTX_FORCE_SYNC, true);
+                            rcBuilder.put(
+                                    AgentSpawnTool.CTX_FORCE_SYNC_TIMEOUT_SECONDS,
+                                    Math.max(
+                                            60,
+                                            activePlan
+                                                    .policySnapshot()
+                                                    .getExecutorSyncTimeoutSeconds()));
+                        }
                         if (!includeChatHistory) {
                             rcBuilder.put(
                                     PlanToHintMiddleware.CONTEXT_KEY_INCLUDE_CHAT_HISTORY, false);
@@ -461,8 +569,7 @@ public class MessagePipeline {
                                 reactAgent =
                                         agentRuntimeDispatcher.buildAgent(
                                                 agent,
-                                                activeProvider,
-                                                activeModelId,
+                                                activePlan,
                                                 config,
                                                 channel,
                                                 sessionInfo.getId(),
@@ -470,31 +577,32 @@ public class MessagePipeline {
                                                 true);
                             }
                         } else if (!usingFallback
-                                && agent.getFallbackModelId() != null
-                                && !agent.getFallbackModelId().isBlank()) {
+                                && activePlan.primaryFallbackSpec() != null
+                                && !activePlan.primaryFallbackSpec().modelId().isBlank()) {
                             // Trigger fallback
                             usingFallback = true;
-                            attempts =
-                                    0; // Reset attempts, allowing fallback model to retry (or only
-                            // one chance, here reset means it also enjoys retries)
+                            attempts = 0;
+                            ResolvedModelSpec fbSpec = activePlan.primaryFallbackSpec();
                             LOGGER.log(
                                     Level.INFO,
                                     "Primary model exceeded max retries, attempting to switch to"
                                             + " fallback model: {0}",
-                                    agent.getFallbackModelId());
+                                    fbSpec.modelId());
 
-                            ProviderInfo fallbackProvider =
-                                    providerService.listProviders().stream()
-                                            .filter(
-                                                    p ->
-                                                            p.getId()
-                                                                    .equals(
-                                                                            agent
-                                                                                    .getFallbackProviderId()))
-                                            .findFirst()
-                                            .orElse(provider);
-                            activeProvider = fallbackProvider;
-                            activeModelId = agent.getFallbackModelId();
+                            activeProvider = fbSpec.provider();
+                            activeModelId = fbSpec.modelId();
+                            activePlan =
+                                    new ResolvedExecutionPlan(
+                                            activePlan.effectiveMode(),
+                                            activePlan.engineStrategy(),
+                                            activePlan.delegationMode(),
+                                            fbSpec,
+                                            null,
+                                            activePlan.executorSpec(),
+                                            activePlan.executorFallbackSpec(),
+                                            activePlan.policySnapshot(),
+                                            activePlan.resolutionSource(),
+                                            activePlan.degradationHint());
                             if (reactAgent != null) {
                                 try {
                                     reactAgent.close();
@@ -513,32 +621,36 @@ public class MessagePipeline {
                                     includeChatHistory
                                             ? agentRuntimeDispatcher.buildAgent(
                                                     agent,
-                                                    fallbackProvider,
-                                                    agent.getFallbackModelId(),
+                                                    activePlan,
                                                     config,
                                                     channel,
                                                     sessionInfo.getId())
                                             : agentRuntimeDispatcher.buildAgent(
                                                     agent,
-                                                    fallbackProvider,
-                                                    agent.getFallbackModelId(),
+                                                    activePlan,
                                                     config,
                                                     channel,
                                                     sessionInfo.getId(),
                                                     activeStateStore,
                                                     true);
 
+                            String fbExecutorLabel =
+                                    activePlan.isOrchestratorActive()
+                                                    && activePlan.executorSpec() != null
+                                            ? activePlan.executorSpec().modelId()
+                                            : null;
                             eventHandler =
                                     new StreamingEventHandler(
                                             approvalTracker,
                                             callback,
                                             agent.getId(),
                                             sessionInfo.getId(),
-                                            fallbackProvider.getId(),
-                                            agent.getFallbackModelId(),
+                                            activeProvider.getId(),
+                                            activeModelId,
                                             channel,
                                             sessionInfo.getUserId(),
-                                            route);
+                                            route,
+                                            fbExecutorLabel);
                         } else {
                             LOGGER.log(
                                     Level.SEVERE,
@@ -634,14 +746,31 @@ public class MessagePipeline {
             }
             recordUsage(
                     agent.getId(),
-                    provider.getId(),
-                    modelId,
+                    effectiveProvider.getId(),
+                    effectiveModelId,
                     prompt != null ? prompt : "",
                     completedText,
                     eventHandler);
             // Use PostStreamHandler to execute post-processing logic (title generation, memory
             // synchronization, internal communication reply)
             if (!hasError) {
+                ProviderInfo auxProvider = effectiveProvider;
+                String auxModelId = effectiveModelId;
+                if (activePlan.isOrchestratorActive()
+                        && activePlan.policySnapshot().isRouteAuxiliaryTasksToExecutor()
+                        && activePlan.executorSpec() != null) {
+                    auxProvider = activePlan.executorSpec().provider();
+                    auxModelId = activePlan.executorSpec().modelId();
+                } else {
+                    ResolvedModelSpec auxSpec =
+                            modelRoutingService.resolveAuxiliaryModel(agent).orElse(null);
+                    if (auxSpec != null
+                            && auxSpec.provider() != null
+                            && !auxSpec.modelId().isBlank()) {
+                        auxProvider = auxSpec.provider();
+                        auxModelId = auxSpec.modelId();
+                    }
+                }
                 PostStreamHandler postHandler =
                         new PostStreamHandler(
                                 activeStateStore,
@@ -654,8 +783,8 @@ public class MessagePipeline {
                                 experienceReflectionService,
                                 dialecticUserModelingService,
                                 agent,
-                                provider,
-                                modelId);
+                                auxProvider,
+                                auxModelId);
                 postHandler.executePostProcessing(
                         prompt,
                         completedText,
@@ -836,48 +965,82 @@ public class MessagePipeline {
             String prompt,
             String output,
             StreamingEventHandler handler) {
-        long promptTokens;
-        long completionTokens;
-        long cachedTokens;
-
-        if (handler != null && handler.hasModelUsage()) {
-            promptTokens = handler.getTotalInputTokens();
-            completionTokens = handler.getTotalOutputTokens();
-            cachedTokens = handler.getTotalCachedTokens();
-        } else {
-            promptTokens = Math.max(1, prompt.length() / 4L);
-            completionTokens = Math.max(1, output.length() / 4L);
-            cachedTokens = 0;
-        }
-
+        String today = LocalDate.now().toString();
         List<TokenUsageRecord> usage = repository.loadTokenUsage();
-        TokenUsageRecord u =
-                new TokenUsageRecord(
-                        LocalDate.now().toString(),
-                        providerId,
-                        modelId,
-                        promptTokens,
-                        completionTokens,
-                        cachedTokens);
-        usage.add(u);
+        if (handler != null && handler.hasModelUsage() && !handler.getUsageByModel().isEmpty()) {
+            // Merge buckets with identical (providerId, modelId, role) while separating distinct
+            // models and orchestration roles (orchestrator vs executor vs explorer vs single).
+            Map<String, long[]> mergedByModelRole = new java.util.LinkedHashMap<>();
+            Map<String, String[]> keysByModelRole = new java.util.LinkedHashMap<>();
+            for (Map.Entry<
+                            StreamingEventHandler.ModelUsageKey,
+                            StreamingEventHandler.ModelUsageTotals>
+                    entry : handler.getUsageByModel().entrySet()) {
+                String pId =
+                        entry.getKey().providerId().isBlank()
+                                ? providerId
+                                : entry.getKey().providerId();
+                String mId =
+                        entry.getKey().modelId().isBlank() ? modelId : entry.getKey().modelId();
+                String role =
+                        entry.getKey().role() == null || entry.getKey().role().isBlank()
+                                ? TokenUsageRecord.DEFAULT_ROLE
+                                : entry.getKey().role().trim().toLowerCase();
+                String compositeKey = pId + "\u0000" + mId + "\u0000" + role;
+                keysByModelRole.putIfAbsent(compositeKey, new String[] {pId, mId, role});
+                long[] sums =
+                        mergedByModelRole.computeIfAbsent(compositeKey, ignored -> new long[3]);
+                sums[0] += entry.getValue().inputTokens();
+                sums[1] += entry.getValue().outputTokens();
+                sums[2] += entry.getValue().cachedTokens();
+            }
+            for (Map.Entry<String, long[]> entry : mergedByModelRole.entrySet()) {
+                String[] pmr = keysByModelRole.get(entry.getKey());
+                long[] sums = entry.getValue();
+                usage.add(
+                        new TokenUsageRecord(
+                                today, pmr[0], pmr[1], sums[0], sums[1], sums[2], pmr[2]));
+                LOGGER.log(
+                        Level.INFO,
+                        "Recorded token usage: agent={0}, provider={1}, model={2}, role={3},"
+                                + " promptTokens={4}, completionTokens={5}, cachedTokens={6}"
+                                + " (source: ModelCallEndEvent)",
+                        new Object[] {agentId, pmr[0], pmr[1], pmr[2], sums[0], sums[1], sums[2]});
+            }
+        } else {
+            long promptTokens = Math.max(1, prompt.length() / 4L);
+            long completionTokens = Math.max(1, output.length() / 4L);
+            usage.add(
+                    new TokenUsageRecord(
+                            today,
+                            providerId,
+                            modelId,
+                            promptTokens,
+                            completionTokens,
+                            0,
+                            TokenUsageRecord.DEFAULT_ROLE));
+            LOGGER.log(
+                    Level.INFO,
+                    "Recorded token usage: agent={0}, provider={1}, model={2}, promptTokens={3},"
+                            + " completionTokens={4}, cachedTokens=0 (source: estimated)",
+                    new Object[] {agentId, providerId, modelId, promptTokens, completionTokens});
+        }
         repository.saveTokenUsage(usage);
-        LOGGER.log(
-                Level.INFO,
-                "Recorded token usage: agent={0}, provider={1}, model={2}, promptTokens={3},"
-                        + " completionTokens={4}, cachedTokens={5} (source: {6})",
-                new Object[] {
-                    agentId,
-                    providerId,
-                    modelId,
-                    promptTokens,
-                    completionTokens,
-                    cachedTokens,
-                    (handler != null && handler.hasModelUsage()) ? "ModelCallEndEvent" : "estimated"
-                });
         List<AgentStatRecord> stats = repository.loadAgentStats();
-        AgentStatRecord s = new AgentStatRecord(LocalDate.now().toString(), agentId, 1, 0);
+        AgentStatRecord s = new AgentStatRecord(today, agentId, 1, 0);
         stats.add(s);
         repository.saveAgentStats(stats);
+    }
+
+    private static ExecutionModelOverride extractExecutionOverride(Map<String, Object> route) {
+        if (route == null || route.isEmpty()) {
+            return ExecutionModelOverride.none();
+        }
+        Object raw = route.get(ROUTE_KEY_EXECUTION_OVERRIDE);
+        if (raw instanceof ExecutionModelOverride override) {
+            return override;
+        }
+        return ExecutionModelOverride.none();
     }
 
     /**

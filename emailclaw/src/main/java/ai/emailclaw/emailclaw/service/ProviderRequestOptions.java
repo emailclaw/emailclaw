@@ -95,12 +95,20 @@ public final class ProviderRequestOptions {
     }
 
     public static Map<String, Object> bodyParamsFor(ProviderInfo provider, ModelInfo model) {
+        return bodyParamsFor(provider, model, null);
+    }
+
+    public static Map<String, Object> bodyParamsFor(
+            ProviderInfo provider, ModelInfo model, String reasoningEffort) {
         Map<String, Object> raw = new LinkedHashMap<>();
         if (provider != null && provider.getGenerateKwargs() != null) {
             raw.putAll(provider.getGenerateKwargs());
         }
         if (model != null && model.getMaxInputLength() != null) {
             raw.put("max_input_length", model.getMaxInputLength());
+        }
+        if (hasText(reasoningEffort) && !"auto".equalsIgnoreCase(reasoningEffort.trim())) {
+            raw.put("reasoning_effort", reasoningEffort.trim().toLowerCase(java.util.Locale.ROOT));
         }
         return routeExtraBody(raw);
     }

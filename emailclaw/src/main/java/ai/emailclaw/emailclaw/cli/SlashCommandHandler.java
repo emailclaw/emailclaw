@@ -14,7 +14,11 @@ import ai.emailclaw.emailclaw.ApplicationBootstrap;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ChatMessagePart;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
 import ai.emailclaw.emailclaw.model.ModelInfo;
+import ai.emailclaw.emailclaw.model.ModelRef;
+import ai.emailclaw.emailclaw.model.OrchestratorEngineStrategy;
+import ai.emailclaw.emailclaw.model.OrchestratorSettings;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.model.SkillInfo;
 import ai.emailclaw.emailclaw.model.plan.Plan;
@@ -23,6 +27,8 @@ import ai.emailclaw.emailclaw.service.AgentService;
 import ai.emailclaw.emailclaw.service.ChatService;
 import ai.emailclaw.emailclaw.service.ProviderService;
 import ai.emailclaw.emailclaw.service.SkillService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import ai.emailclaw.emailclaw.service.plan.PlanService;
 import io.agentscope.core.message.Msg;
 import java.io.PrintWriter;
@@ -90,7 +96,7 @@ public class SlashCommandHandler {
             case "/help", "/?" -> printHelp();
             case "/session" -> handleSession(tokens, currentAgent, currentSession, sessionConsumer);
             case "/agent" -> handleAgent(tokens, currentAgent, agentConsumer);
-            case "/model" -> handleModel(tokens, currentAgent);
+            case "/model" -> handleModel(tokens, currentAgent, currentSession);
             case "/skills" -> handleSkills(currentAgent);
             case "/plan" -> handlePlan(currentSession);
             case "/history" -> handleHistory(tokens, currentAgent, currentSession);
@@ -162,6 +168,28 @@ public class SlashCommandHandler {
                         .append(
                                 "          Switch model ID (e.g. /model switch"
                                         + " deepseek/deepseek-chat)\n")
+                        .style(CliTheme.STYLE_BOLD_CYAN)
+                        .append("  /model status")
+                        .style(CliTheme.STYLE_DIM)
+                        .append(
+                                "                  Show active mode, Orchestrator/Executor pair,"
+                                        + " and override source\n")
+                        .style(CliTheme.STYLE_BOLD_CYAN)
+                        .append("  /model orchestrator [p/m]")
+                        .style(CliTheme.STYLE_DIM)
+                        .append(
+                                "      Enable Orchestrator mode for current session (optional"
+                                        + " planner/executor override)\n")
+                        .style(CliTheme.STYLE_BOLD_CYAN)
+                        .append("  /model single [p/m]")
+                        .style(CliTheme.STYLE_DIM)
+                        .append("            Switch current session to single-model mode\n")
+                        .style(CliTheme.STYLE_BOLD_CYAN)
+                        .append("  /model inherit")
+                        .style(CliTheme.STYLE_DIM)
+                        .append(
+                                "                 Clear session model overrides (inherit"
+                                        + " Agent/Global defaults)\n")
                         .style(CliTheme.STYLE_BOLD_CYAN)
                         .append("  /skills")
                         .style(CliTheme.STYLE_DIM)
@@ -343,7 +371,8 @@ public class SlashCommandHandler {
         writer.flush();
     }
 
-    private void handleModel(String[] tokens, AgentInfo currentAgent) {
+    private void handleModel(
+            String[] tokens, AgentInfo currentAgent, ChatSessionInfo currentSession) {
         ProviderService providerService = bootstrapResult.providerService();
         String sub = tokens.length > 1 ? tokens[1].toLowerCase() : "list";
 
@@ -353,6 +382,36 @@ public class SlashCommandHandler {
                             .style(CliTheme.STYLE_BOLD_RED)
                             .append("No active agent selected.")
                             .toAnsi());
+            return;
+        }
+
+        if ("status".equals(sub)) {
+            printModelStatus(currentAgent, currentSession);
+            return;
+        }
+        if ("orchestrator".equals(sub)) {
+            handleModelOrchestrator(tokens, currentAgent, currentSession);
+            return;
+        }
+        if ("single".equals(sub)) {
+            handleModelSingle(tokens, currentAgent, currentSession);
+            return;
+        }
+        if ("inherit".equals(sub)) {
+            if (currentSession == null) {
+                writer.println("No active session.");
+                return;
+            }
+            currentSession.clearModelOverrides();
+            bootstrapResult.chatService().updateSessionModelOverride(currentSession);
+            writer.println(
+                    new AttributedStringBuilder()
+                            .style(CliTheme.STYLE_BOLD_GREEN)
+                            .append(
+                                    "Cleared session model overrides; now inheriting Agent/Global"
+                                            + " settings.")
+                            .toAnsi());
+            printModelStatus(currentAgent, currentSession);
             return;
         }
 
@@ -832,5 +891,230 @@ public class SlashCommandHandler {
         writer.println("Context compaction requested.");
         writer.println();
         writer.flush();
+    }
+
+    private void printModelStatus(AgentInfo currentAgent, ChatSessionInfo currentSession) {
+        ResolvedExecutionPlan plan =
+                bootstrapResult.chatService().resolveExecutionPlan(currentAgent, currentSession);
+        writer.println(CliTheme.formatHeader("Active Model & Orchestrator Status"));
+        writer.println("  Effective Mode:    " + plan.effectiveMode());
+        writer.println("  Resolution Source: " + plan.resolutionSource());
+        if (plan.primarySpec() != null) {
+            writer.println(
+                    "  "
+                            + (plan.isOrchestratorActive()
+                                    ? "Orchestrator Model:"
+                                    : "Primary Model:     ")
+                            + " "
+                            + plan.primarySpec().providerId()
+                            + "/"
+                            + plan.primarySpec().modelId());
+        }
+        if (plan.isOrchestratorActive() && plan.executorSpec() != null) {
+            writer.println(
+                    "  Executor Model:    "
+                            + plan.executorSpec().providerId()
+                            + "/"
+                            + plan.executorSpec().modelId());
+            writer.println("  Delegation Mode:   " + plan.delegationMode());
+            writer.println("  Engine Strategy:   " + plan.engineStrategy());
+        }
+        if (plan.hasDegradationHint()) {
+            writer.println(
+                    new AttributedStringBuilder()
+                            .style(CliTheme.STYLE_BOLD_YELLOW)
+                            .append("  Note: ")
+                            .append(plan.degradationHint())
+                            .toAnsi());
+        }
+        writer.println();
+        writer.flush();
+    }
+
+    private void handleModelOrchestrator(
+            String[] tokens, AgentInfo currentAgent, ChatSessionInfo currentSession) {
+        ModelRoutingService routingService = bootstrapResult.modelRoutingService();
+        if (routingService == null) {
+            routingService = bootstrapResult.chatService().getModelRoutingService();
+        }
+        String action = tokens.length > 2 ? tokens[2].trim() : "";
+
+        if ("settings".equalsIgnoreCase(action)) {
+            OrchestratorSettings settings = routingService.getGlobalSettings();
+            writer.println(CliTheme.formatHeader("Global Orchestrator Settings"));
+            writer.println("  Enabled by default:  " + settings.isEnabledByDefault());
+            writer.println(
+                    "  Orchestrator Model:  " + settings.getOrchestratorModel().displayLabel());
+            writer.println("  Executor Model:      " + settings.getExecutorModel().displayLabel());
+            writer.println("  Delegation Mode:     " + settings.getDelegationMode());
+            writer.println("  Engine Strategy:     " + settings.getEngineStrategy());
+            writer.println(
+                    "  Escalation Failures: " + settings.getMaxConsecutiveExecutorFailures());
+            writer.println("  Max Parallel Exec:   " + settings.getMaxParallelExecutors());
+            writer.println("  Auxiliary Routing:   " + settings.isRouteAuxiliaryTasksToExecutor());
+            writer.println();
+            writer.flush();
+            return;
+        }
+
+        if ("set-engine".equalsIgnoreCase(action)) {
+            if (tokens.length < 4) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append(
+                                        "Usage: /model orchestrator set-engine"
+                                                + " <subagent|in-session>")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            String rawEngine = tokens[3].trim().toLowerCase();
+            OrchestratorEngineStrategy chosen;
+            if ("subagent".equals(rawEngine)
+                    || "subagent_delegation".equals(rawEngine)
+                    || "delegation".equals(rawEngine)) {
+                chosen = OrchestratorEngineStrategy.SUBAGENT_DELEGATION;
+            } else if ("in-session".equals(rawEngine)
+                    || "in_session".equals(rawEngine)
+                    || "in_session_phase_switch".equals(rawEngine)
+                    || "phase-switch".equals(rawEngine)) {
+                chosen = OrchestratorEngineStrategy.IN_SESSION_PHASE_SWITCH;
+            } else {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append(
+                                        "Unknown engine '"
+                                                + tokens[3]
+                                                + "'. Choose 'subagent' or 'in-session'.")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            OrchestratorSettings settings = routingService.getGlobalSettings();
+            settings.setEngineStrategy(chosen);
+            routingService.saveGlobalSettings(settings);
+            writer.println(
+                    new AttributedStringBuilder()
+                            .style(CliTheme.STYLE_BOLD_GREEN)
+                            .append("Updated global Orchestrator engine strategy to ")
+                            .append(chosen.name())
+                            .toAnsi());
+            writer.flush();
+            return;
+        }
+
+        if ("set-planner".equalsIgnoreCase(action) || "set-executor".equalsIgnoreCase(action)) {
+            if (tokens.length < 4) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append("Usage: /model orchestrator ")
+                                .append(action.toLowerCase())
+                                .append(" <providerId/modelId>")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            ModelRef parsed = ModelRoutingService.parseModelRefString(tokens[3]);
+            if (!parsed.isConfigured()) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append("Invalid model spec. Use <providerId>/<modelId>.")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            OrchestratorSettings settings = routingService.getGlobalSettings();
+            if ("set-planner".equalsIgnoreCase(action)) {
+                settings.setOrchestratorModel(parsed);
+            } else {
+                settings.setExecutorModel(parsed);
+            }
+            routingService.saveGlobalSettings(settings);
+            writer.println(
+                    new AttributedStringBuilder()
+                            .style(CliTheme.STYLE_BOLD_GREEN)
+                            .append("Updated global ")
+                            .append(
+                                    "set-planner".equalsIgnoreCase(action)
+                                            ? "Orchestrator"
+                                            : "Executor")
+                            .append(" model to ")
+                            .append(parsed.displayLabel())
+                            .toAnsi());
+            writer.flush();
+            return;
+        }
+
+        if (currentSession == null) {
+            writer.println("No active session.");
+            writer.flush();
+            return;
+        }
+        currentSession.setModelMode(ModelExecutionMode.ORCHESTRATOR);
+        if (tokens.length >= 3 && !action.isBlank()) {
+            ModelRef plannerRef = ModelRoutingService.parseModelRefString(tokens[2]);
+            if (!plannerRef.isConfigured()) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append(
+                                        "Usage: /model orchestrator [<provider/plannerModel>"
+                                                + " [<provider/executorModel>]]")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            currentSession.setOverrideOrchestratorProviderId(plannerRef.providerId());
+            currentSession.setOverrideOrchestratorModelId(plannerRef.modelId());
+        }
+        if (tokens.length >= 4 && !tokens[3].isBlank()) {
+            ModelRef execRef = ModelRoutingService.parseModelRefString(tokens[3]);
+            if (execRef.isConfigured()) {
+                currentSession.setOverrideExecutorProviderId(execRef.providerId());
+                currentSession.setOverrideExecutorModelId(execRef.modelId());
+            }
+        }
+        bootstrapResult.chatService().updateSessionModelOverride(currentSession);
+        writer.println(
+                new AttributedStringBuilder()
+                        .style(CliTheme.STYLE_BOLD_GREEN)
+                        .append("Enabled Orchestrator mode for current session.")
+                        .toAnsi());
+        printModelStatus(currentAgent, currentSession);
+    }
+
+    private void handleModelSingle(
+            String[] tokens, AgentInfo currentAgent, ChatSessionInfo currentSession) {
+        if (currentSession == null) {
+            writer.println("No active session.");
+            writer.flush();
+            return;
+        }
+        currentSession.setModelMode(ModelExecutionMode.SINGLE);
+        if (tokens.length >= 3) {
+            ModelRef singleRef = ModelRoutingService.parseModelRefString(tokens[2]);
+            if (!singleRef.isConfigured()) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append("Usage: /model single [<providerId>/<modelId>]")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            currentSession.setOverrideProviderId(singleRef.providerId());
+            currentSession.setOverrideModelId(singleRef.modelId());
+        }
+        bootstrapResult.chatService().updateSessionModelOverride(currentSession);
+        writer.println(
+                new AttributedStringBuilder()
+                        .style(CliTheme.STYLE_BOLD_GREEN)
+                        .append("Switched current session to Single Model mode.")
+                        .toAnsi());
+        printModelStatus(currentAgent, currentSession);
     }
 }

@@ -42,6 +42,9 @@ public class GlobalConfig {
     /** Additional skill pool paths; the default skill pool remains fixed to the skills pool in the Emailclaw home directory. */
     private List<String> skillPoolPaths = new ArrayList<>();
 
+    /** Global dual-model Orchestrator settings. */
+    private OrchestratorSettings orchestrator = new OrchestratorSettings();
+
     /**
      * Get currently selected Agent ID.
      *
@@ -138,5 +141,26 @@ public class GlobalConfig {
 
     public void setTimeZone(String _timeZone) {
         timeZone = _timeZone;
+    }
+
+    /**
+     * Get global dual-model Orchestrator settings.
+     *
+     * @return non-null {@link OrchestratorSettings}
+     */
+    public OrchestratorSettings getOrchestrator() {
+        if (orchestrator == null) {
+            orchestrator = new OrchestratorSettings();
+        }
+        return orchestrator;
+    }
+
+    /**
+     * Set global dual-model Orchestrator settings.
+     *
+     * @param orchestrator settings object (null resets to defaults)
+     */
+    public void setOrchestrator(OrchestratorSettings orchestrator) {
+        this.orchestrator = orchestrator != null ? orchestrator : new OrchestratorSettings();
     }
 }

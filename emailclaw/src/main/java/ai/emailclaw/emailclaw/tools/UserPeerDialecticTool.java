@@ -14,6 +14,7 @@ import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.ToolRuntimeContext;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
@@ -78,16 +79,34 @@ public class UserPeerDialecticTool {
                             AgentInfo agent =
                                     runtimeContext != null ? runtimeContext.currentAgent : null;
                             String agentId = agent != null ? agent.getId() : "";
-                            ProviderInfo provider =
-                                    (agent != null
-                                                    && runtimeContext != null
-                                                    && runtimeContext.providerService != null)
-                                            ? runtimeContext
-                                                    .providerService
-                                                    .getById(agent.getProviderId())
-                                                    .orElse(null)
-                                            : null;
-                            String modelId = agent != null ? agent.getModelId() : null;
+                            ProviderInfo provider = null;
+                            String modelId = null;
+                            if (runtimeContext != null
+                                    && runtimeContext.getModelRoutingService() != null) {
+                                ResolvedModelSpec aux =
+                                        runtimeContext
+                                                .getModelRoutingService()
+                                                .resolveAuxiliaryModel(agent)
+                                                .orElse(null);
+                                if (aux != null
+                                        && aux.provider() != null
+                                        && !aux.modelId().isBlank()) {
+                                    provider = aux.provider();
+                                    modelId = aux.modelId();
+                                }
+                            }
+                            if (provider == null || modelId == null || modelId.isBlank()) {
+                                provider =
+                                        (agent != null
+                                                        && runtimeContext != null
+                                                        && runtimeContext.providerService != null)
+                                                ? runtimeContext
+                                                        .providerService
+                                                        .getById(agent.getProviderId())
+                                                        .orElse(null)
+                                                : null;
+                                modelId = agent != null ? agent.getModelId() : null;
+                            }
                             LOGGER.log(
                                     Level.INFO,
                                     "Tool query_user_model invoked: agent={0}, question={1}",

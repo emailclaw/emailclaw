@@ -93,10 +93,22 @@ public class AgentManagementView implements ViewPane {
                 .add(
                         col(
                                 "Model",
-                                a ->
-                                        a.getModelId().isBlank()
-                                                ? "Use global default"
-                                                : a.getModelId()));
+                                a -> {
+                                    if (a.getModelMode()
+                                            == ai.emailclaw.emailclaw.model.ModelExecutionMode
+                                                    .ORCHESTRATOR) {
+                                        return "Orchestrator"
+                                                + (a.getOrchestratorModelOverride().isConfigured()
+                                                        ? " ("
+                                                                + a.getOrchestratorModelOverride()
+                                                                        .modelId()
+                                                                + ")"
+                                                        : " (Global)");
+                                    }
+                                    return a.getModelId().isBlank()
+                                            ? "Use global default"
+                                            : a.getModelId();
+                                }));
         table.getColumns().add(col("Runtime Status", this::statusText));
 
         table.setRowFactory(
@@ -169,6 +181,11 @@ public class AgentManagementView implements ViewPane {
                         if (agent.getId() == null || agent.getId().isBlank()) {
                             agent.setId(
                                     "agent-" + UuidUtils.randomUUIDv7().toString().substring(0, 8));
+                        } else if (agentService.findById(agent.getId()).isPresent()) {
+                            agent.setId(
+                                    agent.getId()
+                                            + "-"
+                                            + UuidUtils.randomUUIDv7().toString().substring(0, 6));
                         }
                         return agent;
                     }

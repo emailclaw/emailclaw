@@ -73,7 +73,8 @@ public class TaskView extends ChatView {
                 agent,
                 ChatSessionInfo.KIND_TASK,
                 currentProject,
-                onOpenTask);
+                onOpenTask,
+                onModelSettings);
         if (taskInfo != null) {
             this.loadSession(taskInfo);
         }

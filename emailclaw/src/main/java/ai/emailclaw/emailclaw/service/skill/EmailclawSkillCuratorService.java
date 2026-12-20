@@ -14,6 +14,8 @@ import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.ProviderService;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
@@ -67,6 +69,7 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
     private final AppContext appContext;
     private final ProviderService providerService;
     private final ExperienceReflectionService reflectionService;
+    private final ModelRoutingService modelRoutingService;
     private final ScheduledExecutorService scheduler;
 
     /**
@@ -80,21 +83,44 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             AppContext appContext,
             ProviderService providerService,
             ExperienceReflectionService reflectionService) {
+        this(appContext, providerService, reflectionService, null, true);
+    }
+
+    public EmailclawSkillCuratorService(
+            AppContext appContext,
+            ProviderService providerService,
+            ExperienceReflectionService reflectionService,
+            ModelRoutingService modelRoutingService) {
+        this(appContext, providerService, reflectionService, modelRoutingService, true);
+    }
+
+    public EmailclawSkillCuratorService(
+            AppContext appContext,
+            ProviderService providerService,
+            ExperienceReflectionService reflectionService,
+            ModelRoutingService modelRoutingService,
+            boolean startScheduler) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.providerService =
                 Objects.requireNonNull(providerService, "providerService must not be null");
         this.reflectionService =
                 Objects.requireNonNull(reflectionService, "reflectionService must not be null");
-        this.scheduler =
-                Executors.newSingleThreadScheduledExecutor(
-                        r -> {
-                            Thread t = new Thread(r, "emailclaw-skill-curator-daemon");
-                            t.setDaemon(true);
-                            return t;
-                        });
-        this.scheduler.scheduleWithFixedDelay(
-                this::curateAllAgentWorkspaces, 10, 360, TimeUnit.MINUTES);
-        LOGGER.info("EmailclawSkillCuratorService initialized and scheduled background sweeps");
+        this.modelRoutingService = modelRoutingService;
+        if (startScheduler) {
+            this.scheduler =
+                    Executors.newSingleThreadScheduledExecutor(
+                            r -> {
+                                Thread t = new Thread(r, "emailclaw-skill-curator-daemon");
+                                t.setDaemon(true);
+                                return t;
+                            });
+            this.scheduler.scheduleWithFixedDelay(
+                    this::curateAllAgentWorkspaces, 10, 360, TimeUnit.MINUTES);
+            LOGGER.info("EmailclawSkillCuratorService initialized and scheduled background sweeps");
+        } else {
+            this.scheduler = null;
+            LOGGER.info("EmailclawSkillCuratorService initialized in on-demand mode");
+        }
     }
 
     /**
@@ -104,17 +130,7 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
         LOGGER.info("Starting scheduled Hermes SkillCurator sweep across all agent workspaces");
         for (AgentInfo agent : appContext.loadAgents()) {
             try {
-                ProviderInfo provider =
-                        agent.getProviderId() != null
-                                ? providerService.getById(agent.getProviderId()).orElse(null)
-                                : null;
-                Model model =
-                        (provider != null
-                                        && agent.getModelId() != null
-                                        && !agent.getModelId().isBlank())
-                                ? DialecticUserModelingService.buildChatModel(
-                                        provider, agent.getModelId())
-                                : null;
+                Model model = resolveCurationModel(agent);
                 curateWorkspace(agent.getId(), model);
             } catch (Exception e) {
                 LOGGER.log(
@@ -123,6 +139,31 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
                         e);
             }
         }
+    }
+
+    Model resolveCurationModel(AgentInfo agent) {
+        if (modelRoutingService != null) {
+            ResolvedModelSpec aux = modelRoutingService.resolveAuxiliaryModel(agent).orElse(null);
+            if (aux != null && aux.provider() != null && !aux.modelId().isBlank()) {
+                LOGGER.log(
+                        Level.FINE,
+                        "Routing SkillCurator LLM call for agent={0} to Executor model={1}/{2}",
+                        new Object[] {
+                            agent != null ? agent.getId() : "null", aux.providerId(), aux.modelId()
+                        });
+                return DialecticUserModelingService.buildChatModel(aux.provider(), aux.modelId());
+            }
+        }
+        if (agent == null
+                || agent.getProviderId() == null
+                || agent.getModelId() == null
+                || agent.getModelId().isBlank()) {
+            return null;
+        }
+        ProviderInfo provider = providerService.getById(agent.getProviderId()).orElse(null);
+        return provider != null
+                ? DialecticUserModelingService.buildChatModel(provider, agent.getModelId())
+                : null;
     }
 
     /**
@@ -324,7 +365,9 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
 
     @Override
     public void close() {
-        scheduler.shutdownNow();
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+        }
         LOGGER.info("EmailclawSkillCuratorService shut down");
     }
 }

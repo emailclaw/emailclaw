@@ -11,6 +11,7 @@
 package ai.emailclaw.emailclaw.storage.sqlite;
 
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -52,6 +53,16 @@ public class SqliteChatSessionRepository {
         session.setKind(rs.getString("kind"));
         session.setDescription(rs.getString("description"));
         session.setStatus(ChatSessionInfo.TaskStatus.fromString(rs.getString("status")));
+        session.setModelMode(
+                ModelExecutionMode.fromString(
+                        rs.getString("model_mode"), ModelExecutionMode.INHERIT));
+        session.setOverrideProviderId(rs.getString("override_provider_id"));
+        session.setOverrideModelId(rs.getString("override_model_id"));
+        session.setOverrideOrchestratorProviderId(
+                rs.getString("override_orchestrator_provider_id"));
+        session.setOverrideOrchestratorModelId(rs.getString("override_orchestrator_model_id"));
+        session.setOverrideExecutorProviderId(rs.getString("override_executor_provider_id"));
+        session.setOverrideExecutorModelId(rs.getString("override_executor_model_id"));
         return session;
     }
 
@@ -64,7 +75,10 @@ public class SqliteChatSessionRepository {
         String sql =
                 """
                 SELECT id, name, project_id, agent_id, user_id, channel, created_at, updated_at,
-                       pinned, kind, description, status
+                       pinned, kind, description, status,
+                       model_mode, override_provider_id, override_model_id,
+                       override_orchestrator_provider_id, override_orchestrator_model_id,
+                       override_executor_provider_id, override_executor_model_id
                 FROM chat_sessions
                 ORDER BY pinned DESC, updated_at DESC
                 """;
@@ -94,7 +108,10 @@ public class SqliteChatSessionRepository {
         String sql =
                 """
                 SELECT id, name, project_id, agent_id, user_id, channel, created_at, updated_at,
-                       pinned, kind, description, status
+                       pinned, kind, description, status,
+                       model_mode, override_provider_id, override_model_id,
+                       override_orchestrator_provider_id, override_orchestrator_model_id,
+                       override_executor_provider_id, override_executor_model_id
                 FROM chat_sessions
                 WHERE id = ?
                 """;
@@ -124,8 +141,13 @@ public class SqliteChatSessionRepository {
         String sql =
                 """
                 INSERT INTO chat_sessions (id, name, project_id, agent_id, user_id, channel,
-                                           created_at, updated_at, pinned, kind, description, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                           created_at, updated_at, pinned, kind, description, status,
+                                           model_mode, override_provider_id, override_model_id,
+                                           override_orchestrator_provider_id,
+                                           override_orchestrator_model_id,
+                                           override_executor_provider_id,
+                                           override_executor_model_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     project_id = excluded.project_id,
@@ -137,7 +159,14 @@ public class SqliteChatSessionRepository {
                     pinned = excluded.pinned,
                     kind = excluded.kind,
                     description = excluded.description,
-                    status = excluded.status;
+                    status = excluded.status,
+                    model_mode = excluded.model_mode,
+                    override_provider_id = excluded.override_provider_id,
+                    override_model_id = excluded.override_model_id,
+                    override_orchestrator_provider_id = excluded.override_orchestrator_provider_id,
+                    override_orchestrator_model_id = excluded.override_orchestrator_model_id,
+                    override_executor_provider_id = excluded.override_executor_provider_id,
+                    override_executor_model_id = excluded.override_executor_model_id;
                 """;
         databaseManager.executeUpdate(
                 conn -> {
@@ -161,8 +190,13 @@ public class SqliteChatSessionRepository {
         String sql =
                 """
                 INSERT INTO chat_sessions (id, name, project_id, agent_id, user_id, channel,
-                                           created_at, updated_at, pinned, kind, description, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                           created_at, updated_at, pinned, kind, description, status,
+                                           model_mode, override_provider_id, override_model_id,
+                                           override_orchestrator_provider_id,
+                                           override_orchestrator_model_id,
+                                           override_executor_provider_id,
+                                           override_executor_model_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     project_id = excluded.project_id,
@@ -174,7 +208,14 @@ public class SqliteChatSessionRepository {
                     pinned = excluded.pinned,
                     kind = excluded.kind,
                     description = excluded.description,
-                    status = excluded.status;
+                    status = excluded.status,
+                    model_mode = excluded.model_mode,
+                    override_provider_id = excluded.override_provider_id,
+                    override_model_id = excluded.override_model_id,
+                    override_orchestrator_provider_id = excluded.override_orchestrator_provider_id,
+                    override_orchestrator_model_id = excluded.override_orchestrator_model_id,
+                    override_executor_provider_id = excluded.override_executor_provider_id,
+                    override_executor_model_id = excluded.override_executor_model_id;
                 """;
         databaseManager.executeTransaction(
                 conn -> {
@@ -267,5 +308,12 @@ public class SqliteChatSessionRepository {
                 s.getStatus() != null
                         ? s.getStatus().name()
                         : ChatSessionInfo.TaskStatus.ACTIVE.name());
+        ps.setString(13, s.getModelMode().name());
+        ps.setString(14, s.getOverrideProviderId());
+        ps.setString(15, s.getOverrideModelId());
+        ps.setString(16, s.getOverrideOrchestratorProviderId());
+        ps.setString(17, s.getOverrideOrchestratorModelId());
+        ps.setString(18, s.getOverrideExecutorProviderId());
+        ps.setString(19, s.getOverrideExecutorModelId());
     }
 }

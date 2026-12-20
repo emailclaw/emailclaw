@@ -11,6 +11,10 @@
 package ai.emailclaw.emailclaw.ui;
 
 import ai.emailclaw.emailclaw.model.AgentInfo;
+import ai.emailclaw.emailclaw.model.AgentTemplateCatalog;
+import ai.emailclaw.emailclaw.model.AgentTemplateCatalog.AgentTemplate;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
+import ai.emailclaw.emailclaw.model.ModelRef;
 import ai.emailclaw.emailclaw.model.SkillInfo;
 import ai.emailclaw.emailclaw.service.ProviderService;
 import ai.emailclaw.emailclaw.service.SkillService;
@@ -22,7 +26,9 @@ import javafx.beans.binding.BooleanBinding;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListCell;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Spinner;
 import javafx.scene.control.TextArea;
@@ -38,6 +44,8 @@ public class AgentFormComponent extends VBox {
     private final ProviderService providerService;
     private final SkillService skillService;
 
+    private HBox templateRow;
+    private ComboBox<AgentTemplate> templateBox;
     private TextField idField;
     private TextField nameField;
     private TextArea descField;
@@ -45,6 +53,10 @@ public class AgentFormComponent extends VBox {
     private ModelSelectionComponent primaryModelBtn;
     private Spinner<Integer> maxRetriesSpinner;
     private ModelSelectionComponent fallbackModelBtn;
+    private ComboBox<ModelExecutionMode> modelModeBox;
+    private ModelSelectionComponent orchOverrideBtn;
+    private ModelSelectionComponent execOverrideBtn;
+    private VBox orchestratorOverrideBox;
     private TextField workspaceField;
 
     private FlowPane skillsPane;
@@ -58,6 +70,9 @@ public class AgentFormComponent extends VBox {
     private String primaryProviderId;
     private String primaryModelId;
 
+    private ModelRef orchestratorOverrideRef = ModelRef.empty();
+    private ModelRef executorOverrideRef = ModelRef.empty();
+
     public AgentFormComponent(ProviderService providerService, SkillService skillService) {
         super(12);
         this.providerService = providerService;
@@ -66,6 +81,18 @@ public class AgentFormComponent extends VBox {
     }
 
     private void buildUi() {
+        templateBox = new ComboBox<>();
+        templateBox.getItems().add(null);
+        templateBox.getItems().addAll(AgentTemplateCatalog.builtInTemplates());
+        templateBox.setButtonCell(templateCell());
+        templateBox.setCellFactory(lv -> templateCell());
+        templateBox.setValue(null);
+        templateBox.setOnAction(e -> applyTemplateSelection(templateBox.getValue()));
+        templateRow = new HBox(8, new Label("Template"), templateBox);
+        templateRow.setAlignment(Pos.CENTER_LEFT);
+        templateRow.setVisible(false);
+        templateRow.setManaged(false);
+
         idField = new TextField();
         idField.setPromptText("e.g: my-agent");
 
@@ -102,6 +129,47 @@ public class AgentFormComponent extends VBox {
                         maxRetriesSpinner);
         fallbackBox.setAlignment(Pos.CENTER_LEFT);
 
+        modelModeBox = new ComboBox<>();
+        modelModeBox.getItems().addAll(ModelExecutionMode.values());
+        modelModeBox.setValue(ModelExecutionMode.INHERIT);
+        HBox modeRow = new HBox(8, new Label("Execution Mode"), modelModeBox);
+        modeRow.setAlignment(Pos.CENTER_LEFT);
+
+        orchOverrideBtn =
+                new ModelSelectionComponent("Inherit Global Orchestrator", providerService);
+        Button clearOrchBtn = new Button("Clear");
+        clearOrchBtn.getStyleClass().add("chip-btn");
+        clearOrchBtn.setOnAction(
+                e -> {
+                    orchestratorOverrideRef = ModelRef.empty();
+                    orchOverrideBtn.setText("Inherit Global Orchestrator");
+                });
+        execOverrideBtn = new ModelSelectionComponent("Inherit Global Executor", providerService);
+        Button clearExecBtn = new Button("Clear");
+        clearExecBtn.getStyleClass().add("chip-btn");
+        clearExecBtn.setOnAction(
+                e -> {
+                    executorOverrideRef = ModelRef.empty();
+                    execOverrideBtn.setText("Inherit Global Executor");
+                });
+        HBox orchOverrideRow =
+                new HBox(8, new Label("Orchestrator Override"), orchOverrideBtn, clearOrchBtn);
+        orchOverrideRow.setAlignment(Pos.CENTER_LEFT);
+        HBox execOverrideRow =
+                new HBox(8, new Label("Executor Override"), execOverrideBtn, clearExecBtn);
+        execOverrideRow.setAlignment(Pos.CENTER_LEFT);
+        orchestratorOverrideBox = new VBox(6, orchOverrideRow, execOverrideRow);
+        orchestratorOverrideBox.setVisible(false);
+        orchestratorOverrideBox.setManaged(false);
+        modelModeBox
+                .valueProperty()
+                .addListener(
+                        (obs, o, n) -> {
+                            boolean showOverrides = n == ModelExecutionMode.ORCHESTRATOR;
+                            orchestratorOverrideBox.setVisible(showOverrides);
+                            orchestratorOverrideBox.setManaged(showOverrides);
+                        });
+
         skillsPane = new FlowPane();
         skillsPane.setHgap(8);
         skillsPane.setVgap(8);
@@ -125,6 +193,7 @@ public class AgentFormComponent extends VBox {
 
         this.getChildren()
                 .addAll(
+                        templateRow,
                         new Label("Agent ID (optional if new)"),
                         idField,
                         new Label("* Name"),
@@ -133,6 +202,8 @@ public class AgentFormComponent extends VBox {
                         descField,
                         modelBox,
                         fallbackBox,
+                        modeRow,
+                        orchestratorOverrideBox,
                         new Label("Workspace Path"),
                         workspaceField,
                         skillsHeader,
@@ -157,6 +228,11 @@ public class AgentFormComponent extends VBox {
     }
 
     public void populate(AgentInfo agent, boolean isNew) {
+        templateRow.setVisible(isNew);
+        templateRow.setManaged(isNew);
+        if (isNew) {
+            templateBox.setValue(null);
+        }
         idField.setEditable(isNew);
         if (isNew) {
             idField.setPromptText("Auto-generated if empty");
@@ -198,6 +274,31 @@ public class AgentFormComponent extends VBox {
                     fallbackModelBtn.setText(m.getName());
                 });
 
+        modelModeBox.setValue(agent.getModelMode());
+        orchestratorOverrideRef = agent.getOrchestratorModelOverride();
+        orchOverrideBtn.setText(
+                orchestratorOverrideRef.isConfigured()
+                        ? orchestratorOverrideRef.displayLabel()
+                        : "Inherit Global Orchestrator");
+        orchOverrideBtn.setOnModelSelected(
+                (p, m) -> {
+                    orchestratorOverrideRef = ModelRef.of(p.getId(), m.getId());
+                    orchOverrideBtn.setText(orchestratorOverrideRef.displayLabel());
+                });
+        executorOverrideRef = agent.getExecutorModelOverride();
+        execOverrideBtn.setText(
+                executorOverrideRef.isConfigured()
+                        ? executorOverrideRef.displayLabel()
+                        : "Inherit Global Executor");
+        execOverrideBtn.setOnModelSelected(
+                (p, m) -> {
+                    executorOverrideRef = ModelRef.of(p.getId(), m.getId());
+                    execOverrideBtn.setText(executorOverrideRef.displayLabel());
+                });
+        boolean showOverrides = agent.getModelMode() == ModelExecutionMode.ORCHESTRATOR;
+        orchestratorOverrideBox.setVisible(showOverrides);
+        orchestratorOverrideBox.setManaged(showOverrides);
+
         skillsPane.getChildren().clear();
         skillChecks.clear();
         List<String> poolSkills =
@@ -228,10 +329,46 @@ public class AgentFormComponent extends VBox {
 
         agent.setFallbackProviderId(this.fallbackProviderId);
         agent.setFallbackModelId(this.fallbackModelId);
+        agent.setModelMode(modelModeBox.getValue());
+        agent.setOrchestratorModelOverride(orchestratorOverrideRef);
+        agent.setExecutorModelOverride(executorOverrideRef);
 
         List<String> selectedSkills =
                 skillChecks.stream().filter(CheckBox::isSelected).map(CheckBox::getText).toList();
         agent.getSkillNames().clear();
         agent.getSkillNames().addAll(selectedSkills);
+    }
+
+    private static ListCell<AgentTemplate> templateCell() {
+        return new ListCell<>() {
+            @Override
+            protected void updateItem(AgentTemplate item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty) {
+                    setText(null);
+                } else if (item == null) {
+                    setText("Custom (Blank Agent)");
+                } else {
+                    setText(item.summaryLabel());
+                }
+            }
+        };
+    }
+
+    private void applyTemplateSelection(AgentTemplate template) {
+        if (template == null) {
+            idField.setText("");
+            nameField.setText("");
+            descField.setText("");
+            workspaceField.setText("");
+            modelModeBox.setValue(ModelExecutionMode.INHERIT);
+            return;
+        }
+        idField.setText(template.id());
+        nameField.setText(template.name());
+        descField.setText(template.description());
+        workspaceField.setText("~/emailclaw/agent-workspace/" + template.id());
+        modelModeBox.setValue(template.recommendedModelMode());
+        skillChecks.forEach(cb -> cb.setSelected(true));
     }
 }

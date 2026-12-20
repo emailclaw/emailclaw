@@ -15,6 +15,7 @@ import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoryService;
+import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.sqlite.Fts5SearchService;
 import ai.emailclaw.emailclaw.util.FileNameUtils;
@@ -66,6 +67,8 @@ public class ToolRuntimeContext {
     private DialecticUserModelingService dialecticUserModelingService;
 
     private final CuratedMemoryStore curatedMemoryStore;
+
+    private final ModelRoutingService modelRoutingService;
 
     public ToolRuntimeContext(
             AppContext repository,
@@ -122,6 +125,32 @@ public class ToolRuntimeContext {
             Fts5SearchService fts5SearchService,
             DialecticUserModelingService dialecticUserModelingService,
             CuratedMemoryStore curatedMemoryStore) {
+        this(
+                repository,
+                agentService,
+                providerService,
+                messageBusService,
+                spawnRegistryService,
+                projectService,
+                memoryService,
+                fts5SearchService,
+                dialecticUserModelingService,
+                curatedMemoryStore,
+                null);
+    }
+
+    public ToolRuntimeContext(
+            AppContext repository,
+            AgentService agentService,
+            ProviderService providerService,
+            MessageBusService messageBusService,
+            SpawnRegistryService spawnRegistryService,
+            ProjectService projectService,
+            MemoryService memoryService,
+            Fts5SearchService fts5SearchService,
+            DialecticUserModelingService dialecticUserModelingService,
+            CuratedMemoryStore curatedMemoryStore,
+            ModelRoutingService modelRoutingService) {
         this.repository = repository;
         this.agentService = agentService;
         this.providerService = providerService;
@@ -132,11 +161,16 @@ public class ToolRuntimeContext {
         this.fts5SearchService = fts5SearchService;
         this.dialecticUserModelingService = dialecticUserModelingService;
         this.curatedMemoryStore = curatedMemoryStore;
+        this.modelRoutingService = modelRoutingService;
         this.currentAgent = agentService.currentDefault();
         LOGGER.log(
                 Level.INFO,
                 "ToolRuntimeContext initialization completed, current Agent: {0}",
                 currentAgent.getId());
+    }
+
+    public ModelRoutingService getModelRoutingService() {
+        return modelRoutingService;
     }
 
     /**

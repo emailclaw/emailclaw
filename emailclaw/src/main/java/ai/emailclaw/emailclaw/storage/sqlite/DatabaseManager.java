@@ -38,7 +38,7 @@ public class DatabaseManager implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(DatabaseManager.class.getName());
     private static final int VALIDATION_TIMEOUT_SECONDS = 2;
     private static final long IDLE_CHECK_THRESHOLD_MS = 10_000L;
-    private static final int TARGET_SCHEMA_VERSION = 7;
+    private static final int TARGET_SCHEMA_VERSION = 9;
 
     private final Path databasePath;
     private final String jdbcUrl;
@@ -445,6 +445,12 @@ public class DatabaseManager implements AutoCloseable {
                         }
                         if (currentVersion < 7) {
                             migrateToV7(conn);
+                        }
+                        if (currentVersion < 8) {
+                            migrateToV8(conn);
+                        }
+                        if (currentVersion < 9) {
+                            migrateToV9(conn);
                         }
                     });
             schemaInitialized.set(true);
@@ -931,6 +937,82 @@ public class DatabaseManager implements AutoCloseable {
                 "Add memory_notes access telemetry/lifecycle state and dialectic_claims decay"
                         + " columns");
         LOGGER.info("Schema migration to V7 completed successfully.");
+    }
+
+    /**
+     * Applies the V8 schema migration adding per-session model execution mode and Orchestrator
+     * model override columns to {@code chat_sessions}.
+     *
+     * @param conn active connection within transaction
+     * @throws SQLException on DDL error
+     */
+    private void migrateToV8(Connection conn) throws SQLException {
+        LOGGER.info(
+                "Applying schema migration to V8 (chat_sessions per-conversation Orchestrator"
+                        + " model overrides)...");
+        try (Statement stmt = conn.createStatement()) {
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN model_mode VARCHAR(32) NOT NULL DEFAULT"
+                            + " 'INHERIT';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_provider_id VARCHAR(255) NOT"
+                            + " NULL DEFAULT '';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_model_id VARCHAR(255) NOT NULL"
+                            + " DEFAULT '';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_orchestrator_provider_id"
+                            + " VARCHAR(255) NOT NULL DEFAULT '';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_orchestrator_model_id"
+                            + " VARCHAR(255) NOT NULL DEFAULT '';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_executor_provider_id"
+                            + " VARCHAR(255) NOT NULL DEFAULT '';");
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE chat_sessions ADD COLUMN override_executor_model_id VARCHAR(255)"
+                            + " NOT NULL DEFAULT '';");
+        }
+        recordSchemaVersion(
+                conn,
+                8,
+                "Add per-session model_mode and Orchestrator/Executor model override columns to"
+                        + " chat_sessions");
+        LOGGER.info("Schema migration to V8 completed successfully.");
+    }
+
+    /**
+     * Applies the V9 schema migration adding {@code model_role} attribution column to {@code
+     * token_usage} for Orchestrator vs Executor token savings analytics.
+     *
+     * @param conn active connection within transaction
+     * @throws SQLException on DDL error
+     */
+    private void migrateToV9(Connection conn) throws SQLException {
+        LOGGER.info("Applying schema migration to V9 (token_usage.model_role attribution)...");
+        try (Statement stmt = conn.createStatement()) {
+            addColumnIfMissing(
+                    stmt,
+                    "ALTER TABLE token_usage ADD COLUMN model_role VARCHAR(32) NOT NULL DEFAULT"
+                            + " 'single';");
+            addColumnIfMissing(
+                    stmt,
+                    "CREATE INDEX IF NOT EXISTS idx_token_usage_role ON token_usage (model_role,"
+                            + " usage_date);");
+        }
+        recordSchemaVersion(
+                conn,
+                9,
+                "Add model_role column and index to token_usage for Orchestrator/Executor"
+                        + " efficiency analytics");
+        LOGGER.info("Schema migration to V9 completed successfully.");
     }
 
     private static void addColumnIfMissing(Statement stmt, String alterSql) {

@@ -19,6 +19,7 @@ import ai.emailclaw.emailclaw.model.ChatMessageRoles;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo;
 import ai.emailclaw.emailclaw.model.ChatSessionInfo.TaskStatus;
 import ai.emailclaw.emailclaw.model.CronJobModel.CronJobSpec;
+import ai.emailclaw.emailclaw.model.ModelExecutionMode;
 import ai.emailclaw.emailclaw.model.ModelInfo;
 import ai.emailclaw.emailclaw.model.ProjectInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
@@ -29,6 +30,7 @@ import ai.emailclaw.emailclaw.service.ChatService;
 import ai.emailclaw.emailclaw.service.CronJobService;
 import ai.emailclaw.emailclaw.service.ProviderService;
 import ai.emailclaw.emailclaw.service.StreamCallback;
+import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import ai.emailclaw.emailclaw.util.DesktopPlatformUtils;
 import ai.emailclaw.emailclaw.util.WebViewUtils;
 import io.agentscope.core.event.ConfirmResult;
@@ -182,6 +184,8 @@ public class ChatView implements ViewPane {
 
     private Consumer<ChatSessionInfo> onOpenTask;
 
+    private Runnable onOpenModelSettings;
+
     public ChatView(
             AgentService agentService,
             ProviderService providerService,
@@ -198,21 +202,10 @@ public class ChatView implements ViewPane {
                 initialAgent,
                 sessionKind,
                 currentProject,
+                null,
                 null);
     }
 
-    /**
-     * Pure DI constructor accepting an onOpenTask navigation callback.
-     *
-     * @param agentService Service managing agent instances
-     * @param providerService Service managing LLM providers
-     * @param chatService Service managing chat sessions and messages
-     * @param cronJobService Service managing scheduled jobs
-     * @param initialAgent Active agent information
-     * @param sessionKind Session kind (CHAT or TASK)
-     * @param currentProject Current project information
-     * @param onOpenTask Callback invoked when a specific task session is requested to be opened
-     */
     public ChatView(
             AgentService agentService,
             ProviderService providerService,
@@ -222,6 +215,28 @@ public class ChatView implements ViewPane {
             String sessionKind,
             ProjectInfo currentProject,
             Consumer<ChatSessionInfo> onOpenTask) {
+        this(
+                agentService,
+                providerService,
+                chatService,
+                cronJobService,
+                initialAgent,
+                sessionKind,
+                currentProject,
+                onOpenTask,
+                null);
+    }
+
+    public ChatView(
+            AgentService agentService,
+            ProviderService providerService,
+            ChatService chatService,
+            CronJobService cronJobService,
+            AgentInfo initialAgent,
+            String sessionKind,
+            ProjectInfo currentProject,
+            Consumer<ChatSessionInfo> onOpenTask,
+            Runnable onOpenModelSettings) {
         this.agentService = agentService;
         this.providerService = providerService;
         this.chatService = chatService;
@@ -233,12 +248,13 @@ public class ChatView implements ViewPane {
                         ? ai.emailclaw.emailclaw.model.ChatSessionInfo.KIND_CHAT
                         : sessionKind;
         this.onOpenTask = onOpenTask;
+        this.onOpenModelSettings = onOpenModelSettings;
         this.title.setText(defaultSessionTitle());
         initCodingModePane();
         initUi();
         restoreCodingModeState();
-        resolveDefaultModel();
         ensureSession();
+        resolveDefaultModel();
         refresh();
         startApprovalListener();
         chatService
@@ -958,18 +974,54 @@ public class ChatView implements ViewPane {
                 (provider, model) -> {
                     selectedProvider = provider;
                     selectedModel = model;
-                    selectModelBtn.setText("Model: " + model.getName());
-                    updateAttachmentTooltip();
-                    if (currentAgent != null) {
+                    if (currentSession != null) {
+                        currentSession.setModelMode(ModelExecutionMode.SINGLE);
+                        currentSession.setOverrideProviderId(provider.getId());
+                        currentSession.setOverrideModelId(model.getId());
+                        chatService.updateSessionModelOverride(currentSession);
+                    } else if (currentAgent != null) {
                         currentAgent.setProviderId(provider.getId());
                         currentAgent.setModelId(model.getId());
                         agentService.save();
                     }
+                    resolveDefaultModel();
                     LOGGER.log(
                             Level.INFO,
-                            "Selected model: provider={0}, model={1}",
-                            new Object[] {provider.getId(), model.getName()});
+                            "Selected conversation model: session={0}, provider={1}, model={2}",
+                            new Object[] {
+                                currentSession != null ? currentSession.getId() : "none",
+                                provider.getId(),
+                                model.getName()
+                            });
                 });
+        selectModelBtn.enableOrchestratorMenu(
+                chatService.getModelRoutingService(),
+                () -> currentAgent,
+                () -> currentSession,
+                selection -> {
+                    if (currentSession != null) {
+                        if (selection.mode() == ModelExecutionMode.INHERIT) {
+                            currentSession.clearModelOverrides();
+                        } else {
+                            currentSession.setModelMode(selection.mode());
+                            if (selection.orchestratorOverride().isConfigured()) {
+                                currentSession.setOverrideOrchestratorProviderId(
+                                        selection.orchestratorOverride().providerId());
+                                currentSession.setOverrideOrchestratorModelId(
+                                        selection.orchestratorOverride().modelId());
+                            }
+                            if (selection.executorOverride().isConfigured()) {
+                                currentSession.setOverrideExecutorProviderId(
+                                        selection.executorOverride().providerId());
+                                currentSession.setOverrideExecutorModelId(
+                                        selection.executorOverride().modelId());
+                            }
+                        }
+                        chatService.updateSessionModelOverride(currentSession);
+                    }
+                    resolveDefaultModel();
+                },
+                onOpenModelSettings);
 
         agentCombo.setStyle(
                 "-fx-background-color: transparent; -fx-border-color: #d1d5db; -fx-border-radius:"
@@ -1333,67 +1385,50 @@ public class ChatView implements ViewPane {
     private void resolveDefaultModel() {
         LOGGER.log(
                 Level.FINE,
-                "Entering resolveDefaultModel, current Agent ID: {0}",
-                currentAgent.getId());
-        // 1. Try to restore the previously saved provider and model from the current Agent's
-        // configuration
-        if (currentAgent.getProviderId() != null && !currentAgent.getProviderId().isBlank()) {
-            LOGGER.log(
-                    Level.FINE, "Persisted providerId detected: {0}", currentAgent.getProviderId());
-            selectedProvider = providerService.getById(currentAgent.getProviderId()).orElse(null);
-            if (selectedProvider != null && currentAgent.getModelId() != null) {
-                LOGGER.log(
-                        Level.FINE, "Persisted modelId detected: {0}", currentAgent.getModelId());
+                "Entering resolveDefaultModel, current Agent ID: {0}, session ID: {1}",
+                new Object[] {
+                    currentAgent != null ? currentAgent.getId() : "null",
+                    currentSession != null ? currentSession.getId() : "null"
+                });
+        ResolvedExecutionPlan plan = chatService.resolveExecutionPlan(currentAgent, currentSession);
+        if (plan != null && plan.primarySpec() != null) {
+            selectedProvider = plan.primarySpec().provider();
+            selectedModel = plan.primarySpec().modelInfo();
+            if (selectedModel == null && !plan.primarySpec().modelId().isBlank()) {
                 selectedModel =
-                        selectedProvider.allModels().stream()
-                                .filter(m -> m.getId().equals(currentAgent.getModelId()))
-                                .findFirst()
-                                .orElse(null);
-                if (selectedModel != null) {
-                    LOGGER.log(
-                            Level.FINE,
-                            "Successfully restored saved model: Provider=[{0}], Model=[{1}]",
-                            new Object[] {selectedProvider.getName(), selectedModel.getName()});
-                } else {
-                    LOGGER.log(
-                            Level.WARNING,
-                            "Cannot find configuration for persisted model ID [{0}], will attempt"
-                                    + " fallback",
-                            currentAgent.getModelId());
-                }
+                        new ModelInfo(
+                                plan.primarySpec().modelId(), plan.primarySpec().modelId(), false);
+                selectedModel.setProviderId(plan.primarySpec().providerId());
             }
-        }
-        // 2. If no saved configuration, or if model cannot be found based on saved configuration,
-        // use fallback strategy
-        if (selectedProvider == null || selectedModel == null) {
-            LOGGER.fine(
-                    "No valid saved model configuration found, executing fallback strategy to find"
-                            + " an available model...");
-            selectedModel = providerService.getDefaultModel();
-        }
-        // 3. Display the name of the finally selected model on the button in the upper right corner
-        // of the interface
-        if (selectedModel != null) {
-            // Only derive the provider from the model when there is no resolved provider, or when
-            // the model's explicit providerId disagrees with the resolved provider (fallback path).
-            // Catalog models (ProviderCatalog) never set their providerId, so blindly overwriting
-            // selectedProvider here would null a valid provider resolved from the agent's persisted
-            // configuration.
-            String modelProviderId = selectedModel.getProviderId();
-            if (selectedProvider == null
-                    || (modelProviderId != null
-                            && !modelProviderId.isBlank()
-                            && !modelProviderId.equals(selectedProvider.getId()))) {
-                selectedProvider = providerService.getById(modelProviderId).orElse(null);
+            selectModelBtn.setText(plan.summaryLabel());
+            StringBuilder tip = new StringBuilder();
+            tip.append("Mode: ").append(plan.effectiveMode());
+            tip.append(" (").append(plan.resolutionSource()).append(")");
+            tip.append("\nPrimary: ")
+                    .append(plan.primarySpec().providerId())
+                    .append("/")
+                    .append(plan.primarySpec().modelId());
+            if (plan.isOrchestratorActive() && plan.executorSpec() != null) {
+                tip.append("\nExecutor: ")
+                        .append(plan.executorSpec().providerId())
+                        .append("/")
+                        .append(plan.executorSpec().modelId());
             }
-            selectModelBtn.setText("Model: " + selectedModel.getName());
+            if (plan.hasDegradationHint()) {
+                tip.append("\nNote: ").append(plan.degradationHint());
+            }
+            selectModelBtn.setTooltip(new Tooltip(tip.toString()));
         } else {
+            selectedProvider = null;
+            selectedModel = null;
             selectModelBtn.setText("Select model");
+            selectModelBtn.setTooltip(null);
         }
         LOGGER.log(
                 Level.INFO,
-                "resolveDefaultModel result: selectedProvider={0}, selectedModel={1}",
+                "resolveDefaultModel result: mode={0}, selectedProvider={1}, selectedModel={2}",
                 new Object[] {
+                    plan != null ? plan.effectiveMode() : "null",
                     selectedProvider == null
                             ? "null"
                             : selectedProvider.getId() + "/" + selectedProvider.getName(),
@@ -1910,9 +1945,13 @@ public class ChatView implements ViewPane {
         html.append("<script>\n");
         html.append(
                 "function scrollToBottom() { window.scrollTo(0, document.body.scrollHeight); }\n");
-        html.append("function toggleExpand(el) {\n");
-        html.append("  var inner = el.querySelector('.expandable-inner');\n");
-        html.append("  var icon = el.querySelector('.expand-icon');\n");
+        html.append("function toggleExpand(el, ev) {\n");
+        html.append("  if (ev && ev.stopPropagation) { ev.stopPropagation(); }\n");
+        html.append("  var inner = el.querySelector(':scope > .expandable-inner');\n");
+        html.append("  if (!inner) { inner = el.querySelector('.expandable-inner'); }\n");
+        html.append("  var icon = el.querySelector(':scope > .block-head .expand-icon');\n");
+        html.append("  if (!icon) { icon = el.querySelector('.expand-icon'); }\n");
+        html.append("  if (!inner || !icon) { return; }\n");
         html.append("  if (inner.classList.contains('collapsed')) {\n");
         html.append(
                 "    inner.classList.remove('collapsed'); inner.classList.add('expanded');"
@@ -2003,8 +2042,8 @@ public class ChatView implements ViewPane {
                             .append("'>")
                             .append(escape(m.getRole()))
                             .append("</div>");
-                    for (ChatMessagePart part : displayParts(m)) {
-                        renderAssistantPart(html, part);
+                    for (ChatMessagePart part : groupSubagentStageParts(displayParts(m))) {
+                        renderAssistantPart(html, part, false);
                     }
                 }
                 html.append("</div></div>\n");
@@ -2036,38 +2075,216 @@ public class ChatView implements ViewPane {
      * For tool result types, parses {@code <<<FILE_DIFF>>>} tag blocks and renders them as expandable diff panels,
      * allowing users to visually see which lines were added or deleted in file modifications.
      */
+    /**
+     * Groups contiguous {@code [Subagent: <name>]} parts emitted during Orchestrator delegation
+     * into single default-collapsed {@link ChatMessagePart#SUB_AGENT_EVENT} stage cards so the main
+     * chat timeline highlights Orchestrator reasoning and final deliverables cleanly.
+     */
+    static List<ChatMessagePart> groupSubagentStageParts(List<ChatMessagePart> rawParts) {
+        if (rawParts == null || rawParts.isEmpty()) {
+            return List.of();
+        }
+        List<ChatMessagePart> grouped = new ArrayList<>();
+        String activeSubagent = null;
+        String activeModel = "";
+        List<ChatMessagePart> activeRun = new ArrayList<>();
+
+        for (ChatMessagePart part : rawParts) {
+            if (part == null) {
+                continue;
+            }
+            SubagentTag tag = parseSubagentTitle(part.getTitle());
+            if (tag != null && !ChatMessagePart.SUB_AGENT_EVENT.equals(part.getType())) {
+                if (activeSubagent != null && !activeSubagent.equals(tag.subagentName())) {
+                    grouped.add(buildSubagentStageCard(activeSubagent, activeModel, activeRun));
+                    activeRun = new ArrayList<>();
+                    activeModel = "";
+                }
+                activeSubagent = tag.subagentName();
+                if (!tag.modelLabel().isBlank()) {
+                    activeModel = tag.modelLabel();
+                }
+                ChatMessagePart child = part.copy();
+                child.setTitle(tag.innerTitle());
+                activeRun.add(child);
+            } else {
+                if (activeSubagent != null) {
+                    grouped.add(buildSubagentStageCard(activeSubagent, activeModel, activeRun));
+                    activeSubagent = null;
+                    activeModel = "";
+                    activeRun = new ArrayList<>();
+                }
+                grouped.add(part);
+            }
+        }
+        if (activeSubagent != null) {
+            grouped.add(buildSubagentStageCard(activeSubagent, activeModel, activeRun));
+        }
+        return grouped;
+    }
+
+    private record SubagentTag(String subagentName, String modelLabel, String innerTitle) {}
+
+    private static SubagentTag parseSubagentTitle(String title) {
+        if (title == null) {
+            return null;
+        }
+        String prefix = "[Subagent: ";
+        if (!title.startsWith(prefix)) {
+            return null;
+        }
+        int closeIdx = title.indexOf(']', prefix.length());
+        if (closeIdx <= prefix.length()) {
+            return null;
+        }
+        String inside = title.substring(prefix.length(), closeIdx).trim();
+        if (inside.isEmpty()) {
+            return null;
+        }
+        String subagentName = inside;
+        String modelLabel = "";
+        int sepIdx = inside.indexOf(" · ");
+        if (sepIdx > 0) {
+            subagentName = inside.substring(0, sepIdx).trim();
+            modelLabel = inside.substring(sepIdx + 3).trim();
+        }
+        String innerTitle = title.substring(closeIdx + 1).trim();
+        return new SubagentTag(subagentName, modelLabel, innerTitle);
+    }
+
+    private static ChatMessagePart buildSubagentStageCard(
+            String subagentName, String modelLabel, List<ChatMessagePart> children) {
+        int toolCalls = 0;
+        int thinkingSteps = 0;
+        boolean hasWarning = false;
+        for (ChatMessagePart child : children) {
+            String t = ChatMessagePart.normalizeType(child.getType());
+            if (ChatMessagePart.TOOL_CALL.equals(t)) {
+                toolCalls++;
+            } else if (ChatMessagePart.THINKING.equals(t)) {
+                thinkingSteps++;
+            } else if (ChatMessagePart.ERROR.equals(t)) {
+                hasWarning = true;
+            } else if (ChatMessagePart.TOOL_RESULT.equals(t)) {
+                String body = child.getText() == null ? "" : child.getText();
+                if (body.contains("[APPROVAL_REQUIRED]")
+                        || body.contains("BLOCKED_NEEDS_REPLAN")
+                        || body.contains("Exit code: 1")
+                        || body.contains("BUILD FAILURE")) {
+                    hasWarning = true;
+                }
+            }
+        }
+        StringBuilder stats = new StringBuilder();
+        if (toolCalls > 0) {
+            stats.append(toolCalls).append(toolCalls == 1 ? " tool call" : " tool calls");
+        }
+        if (thinkingSteps > 0) {
+            if (!stats.isEmpty()) {
+                stats.append(" · ");
+            }
+            stats.append(thinkingSteps).append(" reasoning");
+        }
+        if (stats.isEmpty()) {
+            stats.append(children.size()).append(children.size() == 1 ? " step" : " steps");
+        }
+        ChatMessagePart card =
+                new ChatMessagePart(
+                        ChatMessagePart.SUB_AGENT_EVENT,
+                        subagentName,
+                        hasWarning ? "WARN:" + stats : "OK:" + stats,
+                        Map.of(),
+                        children);
+        card.setToolName(subagentName);
+        card.setId(modelLabel == null ? "" : modelLabel);
+        return card;
+    }
+
     private void renderAssistantPart(StringBuilder html, ChatMessagePart part) {
-        if (part == null || part.getText() == null || part.getText().trim().isEmpty()) {
+        renderAssistantPart(html, part, false);
+    }
+
+    private void renderAssistantPart(
+            StringBuilder html, ChatMessagePart part, boolean insideStage) {
+        if (part == null) {
             return;
         }
         String type = ChatMessagePart.normalizeType(part.getType());
+        boolean hasSubParts = part.getSubParts() != null && !part.getSubParts().isEmpty();
+        if ((part.getText() == null || part.getText().trim().isEmpty()) && !hasSubParts) {
+            return;
+        }
         if (ChatMessagePart.TEXT.equals(type)) {
-            html.append("<div class='content content-assistant'>")
-                    .append(markdownToHtml(part.getText()))
-                    .append("</div>");
+            if (insideStage) {
+                html.append("<div class='subagent-note'>")
+                        .append(markdownToHtml(part.getText()))
+                        .append("</div>");
+            } else {
+                html.append("<div class='content content-assistant'>")
+                        .append(markdownToHtml(part.getText()))
+                        .append("</div>");
+            }
             return;
         }
 
         if (ChatMessagePart.SUB_AGENT_EVENT.equals(type)) {
-            String titleText =
-                    "🤖 Sub-Agent executing: "
-                            + (part.getTitle() == null || part.getTitle().isBlank()
+            String rawSubName =
+                    part.getToolName() != null && !part.getToolName().isBlank()
+                            ? part.getToolName()
+                            : (part.getTitle() == null || part.getTitle().isBlank()
                                     ? "Sub-Agent"
                                     : part.getTitle());
-            html.append(
-                    "<div class='content content-sub_agent_event expandable-container'"
-                            + " onclick='toggleExpand(this)'>");
-            html.append("<div class='block-head'>");
-            html.append("<span class='block-title'>").append(escape(titleText)).append("</span>");
+            String lowerName = rawSubName.toLowerCase();
+            String variantClass = "subagent-generic";
+            String badgeLabel = "🤖 " + rawSubName;
+            if (lowerName.startsWith("executor") || lowerName.startsWith("general-purpose")) {
+                variantClass = "subagent-executor";
+                badgeLabel = "⚡ " + rawSubName;
+            } else if (lowerName.startsWith("explorer")) {
+                variantClass = "subagent-explorer";
+                badgeLabel = "🔍 " + rawSubName;
+            }
+            String modelLabel = part.getId() != null ? part.getId().trim() : "";
+            String summaryRaw = part.getText() != null ? part.getText().trim() : "";
+            boolean isWarn = summaryRaw.startsWith("WARN:");
+            String summaryText =
+                    summaryRaw.startsWith("WARN:")
+                            ? summaryRaw.substring(5).trim()
+                            : (summaryRaw.startsWith("OK:")
+                                    ? summaryRaw.substring(3).trim()
+                                    : summaryRaw);
+            html.append("<div class='content content-sub_agent_event ")
+                    .append(variantClass)
+                    .append(" expandable-container' onclick='toggleExpand(this, event)'>");
+            html.append("<div class='block-head subagent-head'>");
+            html.append("<span class='block-title'>");
+            html.append("<span class='subagent-badge'>")
+                    .append(escape(badgeLabel))
+                    .append("</span>");
+            if (!modelLabel.isBlank()) {
+                html.append("<span class='subagent-model-pill'>")
+                        .append(escape(modelLabel))
+                        .append("</span>");
+            }
+            if (!summaryText.isBlank()) {
+                html.append("<span class='subagent-stats'>")
+                        .append(escape(summaryText))
+                        .append("</span>");
+            }
+            html.append("</span>");
+            html.append("<span class='subagent-head-right'>");
+            html.append("<span class='")
+                    .append(isWarn ? "subagent-status-warn" : "subagent-status-ok")
+                    .append("'>")
+                    .append(isWarn ? "⚠ Review" : "✓ Done")
+                    .append("</span>");
             html.append("<span class='expand-icon'>▼</span>");
+            html.append("</span>");
             html.append("</div>");
-            html.append(
-                    "<div class='block-body expandable-inner collapsed' style='padding-left:16px;"
-                            + " border-left:2px solid #ccc;'>");
-            // Recursive rendering
+            html.append("<div class='block-body subagent-body expandable-inner collapsed'>");
             if (part.getSubParts() != null) {
                 for (ChatMessagePart subPart : part.getSubParts()) {
-                    renderAssistantPart(html, subPart);
+                    renderAssistantPart(html, subPart, true);
                 }
             }
             html.append("</div>");
@@ -2124,7 +2341,7 @@ public class ChatView implements ViewPane {
         }
         html.append("<div class='content content-")
                 .append(cssClass)
-                .append(" expandable-container' onclick='toggleExpand(this)'>");
+                .append(" expandable-container' onclick='toggleExpand(this, event)'>");
         html.append("<div class='block-head'>");
         html.append("<span class='block-title'>").append(escape(titleText)).append("</span>");
         html.append("<span class='expand-icon'>▼</span>");
@@ -2964,6 +3181,7 @@ public class ChatView implements ViewPane {
             // Use the session object queried from the database to ensure data is up-to-date
             currentSession = validatedSession;
         }
+        resolveDefaultModel();
         refresh();
     }
 
@@ -2996,6 +3214,7 @@ public class ChatView implements ViewPane {
                     @Override
                     public void switchSession(ChatSessionInfo session) {
                         currentSession = session;
+                        resolveDefaultModel();
                         refresh();
                         title.setText(getSessionTitle(session));
                     }

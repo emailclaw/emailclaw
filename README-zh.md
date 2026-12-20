@@ -56,6 +56,7 @@ Emailclaw 把 AI Agent 放进每个人都熟悉的邮箱。它不是把电子邮
 - **主题级项目隔离**：New Subject, New Project；TaskId 绑定邮件线程、会话历史和项目目录。
 - **本地优先**：配置、项目、会话、附件、工作区、日志与插件保存在你控制的机器上。
 - **受控的 Agent 行动**：模型、工具、Skills、MCP、定时任务和插件可组合使用；高风险工具调用可通过邮件四位确认码审批。
+- **双模型 Orchestrator（`Orchestrator Model` + `Executor Model`）**：将双模型编排作为与 Agent 正交的执行配置层引入，全渠道（邮件、桌面端、CLI、定时任务）均可用旗舰模型负责规划、架构决策与验收，用更快更低成本的执行模型承接搜索、编辑、构建、测试及后台维护；支持隔离委派（`SUBAGENT_DELEGATION`，默认且支持跨厂商混搭）与同协议族单流切换（`IN_SESSION_PHASE_SWITCH`）双引擎、连续失败/HITL 审批自动上报、子代理折叠阶段卡片及按角色分账的 Token 节省看板。
 - **极客与终端交互：Rich Terminal Experience (JLine 4.5.0 CLI)**：内置工业级命令行交互式 REPL 与非交互式批处理运行引擎（`emailclaw cli`、`emailclaw run "<prompt>"`）。基于 JLine 4.5.0 构建，支持 Token/思考链/工具调用高清流式卡片渲染、斜杠命令系统（`/session`、`/agent`、`/model`、`/skills`、`/plan` 等）、Tab 智能补全、实时语法高亮、持久化历史记录（`~/emailclaw/.cli-history`）、JUL 运行时日志重定向隔离以及人机协同（HITL）交互式安全审批门禁。
 - **适合长期运行**：支持 Linux 无界面服务模式、开机启动、Cron 自动化和日志排障。
 - **连接顶级 AI CLI 的天然桥梁**：以所有人每天都在使用的电子邮件为桥梁（无需安装任何额外 App），连接并无缝调度 Google Antigravity CLI (`agy`)、Claude Code CLI (`claude`)、OpenAI Codex CLI (`codex`) 与 OpenCode CLI (`opencode`) 等前沿编程工具。
@@ -122,9 +123,10 @@ Agent 在隔离工作区中推理、调用受控工具、生成结果
 
 启动桌面应用后：
 
-1. 在 **Providers** 添加模型服务的 Base URL、API Key 和模型 ID。
-2. 在 **Agents** 创建或选择一个默认 Agent，并选择模型与系统提示词。
-3. 建议先在本地聊天中发一条简单消息，确认模型凭据和网络可用。
+1. 在 **Settings / Models** 添加模型服务商的 Base URL、API Key 和模型 ID，并设置 **Default LLM**。
+2. *（可选）* 在 **Settings / Models** 中的 **Orchestrator Settings** 卡片配置旗舰 **Orchestrator Model**（规划、设计与验收）和高速 **Executor Model**（搜索、编辑、构建、测试与后台策展）；也可以在聊天窗口的模型选择器中直接勾选 **Use Orchestrator** 按会话独立开启。
+3. 在 **Agents** 中选择 `Default Agent`（或基于内置角色模板创建自定义 Agent），并确认模型与执行模式。
+4. 建议先在本地聊天中发一条简单消息，确认模型凭据和网络可用。
 
 ### 3. 配置 Emailclaw Channel
 
@@ -249,11 +251,17 @@ cat incident.log | emailclaw run -p "分析此系统日志并提取根因"
 
 # 结构化 JSON 输出供下游程序直接消费
 emailclaw run "提取数据" --json
+
+# 使用双模型 Orchestrator 模式执行复杂任务（旗舰规划 + 高速执行）
+emailclaw run --mode orchestrator \
+  --orchestrator-model gemini/gemini-3.1-pro-preview \
+  --executor-model gemini/gemini-3-flash-preview \
+  "分析构建失败原因并修复单元测试"
 ```
 
 ### 核心终端特性：
 - **极致行编辑与历史持久化**：历史记录自动归档于 `~/emailclaw/.cli-history/history`，支持跨会话记忆、命令去重与感叹号转义安全保护。
-- **智能斜杠命令与多服务商模型热切换**：全面支持 `/help`、`/session`（查看/新建/切换会话）、`/agent`（查看/切换当前智能体）、`/model`（列出所有配置的服务商 `providerId (providerName)` 与其所属模型）、`/model switch`（支持纯 `<模型ID>`、`<服务商ID>/<模型ID>` 或 `<服务商ID>:<模型ID>`，具备跨服务商智能自动推导）、`/skills`（技能池盘点）、`/plan`（查看规划与子任务状态）、`/history`、`/clear` 与 `/exit`。
+- **智能斜杠命令、多服务商与 Orchestrator 切换**：全面支持 `/help`、`/session`（查看/新建/切换会话）、`/agent`（查看/切换当前智能体）、`/model`（列出所有配置的服务商 `providerId (providerName)` 与其所属模型）、`/model status`、`/model switch`（支持 `<模型ID>`、`<服务商ID>/<模型ID>` 或 `<服务商ID>:<模型ID>`）、`/model orchestrator`（按会话启用 Orchestrator 或配置全局 `set-planner` / `set-executor` / `set-engine`）、`/model single`、`/model inherit`、`/skills`（技能池盘点）、`/plan`（查看规划与子任务状态）、`/history`、`/compact`、`/clear` 与 `/exit`。
 - **精美流式卡片渲染**：模型思考链（`💭 Thinking`）、工具调用参数卡片（`🛠️ Tool Execution`）、工具完成摘要（`✔️ Tool Result`）与文本实时平滑刷新。
 - **终端人机协同安全门禁（HITL）**：高风险操作在终端自动弹出告警卡片，支持 `[Y] 允许本次`、`[A] 本工具总是允许` 或 `[N] 拒绝`。
 - **日志静默重定向**：JUL 运行时日志自动隔离至 `~/emailclaw/logs/cli-runtime.log`，绝不干扰终端提示符与屏幕。
@@ -352,6 +360,33 @@ Emailclaw 以开箱即用的插件形式提供了连接业界四大顶级 AI 编
    - 借鉴 Honcho 认知建模，通过黑格尔辩证法（正题 Thesis → 反题 Antithesis → 合题 Synthesis）持续从对话中提炼用户认知事实与 Agent 行为契约，动态生成 `USER.md` 与 `PROFILE.md` 并缓存注入 Prompt。
 7. **技能视图 UI 状态可视化与一键还原（`SkillsView`）**：
    - 界面直观展示技能的 `ACTIVE`、`STALE`、`ARCHIVED`、`DRAFT` 彩色状态徽章及使用遥测指标，支持按生命周期状态快速筛选，并提供一键 `Restore` 还原按钮，可将已归档技能秒级唤醒恢复至活跃池。
+
+## 双模型 Orchestrator（旗舰质量，更低 Token 成本）
+
+Emailclaw 借鉴 Google Antigravity 的 Orchestrator Settings 理念，将 **Orchestrator** 设计为与 Agent 身份正交的 **模型与执行配置层（Model / Execution Profile）**，而非独立固化的系统 Agent。无论是 `Default Agent` 还是任意自定义 Agent，在**邮件、桌面端、CLI 与定时任务**中均可无缝组合旗舰规划模型与高速执行模型，同时保持统一的 Hermes 三层记忆与项目隔离边界：
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                    Emailclaw 双模型 Orchestrator 执行架构                     │
+│                                                                              │
+│      四级优先级路由：CLI/调用覆写 > 会话级覆写 > Agent 默认绑定 > 全局默认      │
+│                                                                              │
+│  Orchestrator Model（规划 / 架构决策 / 质量验收）                              │
+│    ├── 负责拆解任务、做关键决策、复核执行结果并统一交付附件（deliver_artifact）  │
+│    ├── 委派重型执行循环 ──► Executor Model（快速、低成本执行模型）              │
+│    │     • explorer（严格只读侦察） • executor（编辑、Shell、构建、测试）      │
+│    │     • 连续失败熔断器（失败达阈值自动剥离工具并结构化上报 Orchestrator）     │
+│    │     • 跨层 HITL 审批上报（完整打通桌面审批弹窗与邮件 4 位确认码）          │
+│    └── 自动将上下文压缩、记忆/技能策展、辩证用户建模与经验反思下沉至 Executor    │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **全局 / Agent / 会话 / CLI 四级管控**：在 **Settings / Models → Orchestrator Settings** 配置全局默认双模型（支持一键 **Auto-suggest fast model** 推荐）；在桌面聊天模型菜单顶部直接勾选 **Use Orchestrator** 即可按当前会话独立启停（持久化于 SQLite，不再误改 Agent 全局配置）；在 CLI 中支持 `emailclaw run --mode orchestrator` 与 `/model orchestrator`。
+- **双执行引擎可选**：
+  - `SUBAGENT_DELEGATION` *（默认推荐）*：以隔离上下文运行叶节点 `executor` / `explorer` 子代理，完整对齐 `PathPolicy` 工具安全策略并天然支持跨厂商模型混搭（例如 Gemini/Claude 规划 + DeepSeek/Flash 执行）。
+  - `IN_SESSION_PHASE_SWITCH` *（可选进阶）*：在单流会话内按阶段动态切换模型（`PLANNING → EXECUTING → ESCALATED / REVIEWING`），内置跨模型 `ThinkingBlock` 清洗与小窗口压缩对齐；若检测到跨厂商协议族组合，自动安全回退至 `SUBAGENT_DELEGATION`。
+- **精准分角色计费与阶段可视化**：按 `(providerId, modelId, modelRole)`（`orchestrator` / `executor` / `explorer` / `single`）分桶记账；桌面聊天将子代理执行过程聚合为默认折叠的阶段卡片（展示 `⚡ executor` / `🔍 explorer`、模型胶囊、工具次数与 `✓ Done` / `⚠ Review` 状态）；**Settings / Token Usage** 新增 **Orchestrator Efficiency & Token Offload** 省钱效率看板。
+- **清爽初始化与角色模板化**：全新安装仅默认创建干净的 `Default Agent`，历史 4 个角色 Agent（`Planner`、`Executor`、`Reviewer`、`Synthesizer`）转为 **Settings / Agents → + Create Agent** 中的可选创建模板（老用户已有 `agents.json` 全量无损保留）。
 
 ## 文档
 

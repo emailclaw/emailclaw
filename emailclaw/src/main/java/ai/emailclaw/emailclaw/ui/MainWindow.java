@@ -203,7 +203,11 @@ public class MainWindow extends BorderPane {
                                 currentAgent,
                                 ChatSessionInfo.KIND_CHAT,
                                 currentProject,
-                                this::showTaskView));
+                                this::showTaskView,
+                                () -> {
+                                    showSystemSettingsSidebar();
+                                    showView(ViewIds.MODELS);
+                                }));
         factories.put(ViewIds.INBOX, () -> new InboxView(messageBusService));
         factories.put(
                 ViewIds.SESSIONS_TASK,
@@ -286,7 +290,8 @@ public class MainWindow extends BorderPane {
                                     if (chatPane instanceof ChatView chatView) {
                                         chatView.applyPersistedModelSelection();
                                     }
-                                }));
+                                },
+                                chatService.getModelRoutingService()));
         factories.put(ViewIds.SKILL_POOL, () -> new SkillPoolView(repository, skillService));
         factories.put(ViewIds.SKILL_MARKET, () -> new SkillMarketView(marketService));
         factories.put(ViewIds.TOKEN_USAGE, () -> new TokenUsageView(repository));
