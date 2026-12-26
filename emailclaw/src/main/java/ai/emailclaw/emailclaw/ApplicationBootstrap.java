@@ -69,6 +69,7 @@ import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.service.skill.EmailclawSkillCuratorService;
 import ai.emailclaw.emailclaw.service.skill.ExperienceReflectionService;
+import ai.emailclaw.emailclaw.service.skill.SkillLockGuard;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.AppHomeResolver;
 import ai.emailclaw.emailclaw.storage.AppPaths;
@@ -353,6 +354,7 @@ public final class ApplicationBootstrap {
                         webFetchCoordinator,
                         browserSessionManager);
         SkillService skillService = new SkillService(repository);
+        SkillLockGuard skillLockGuard = new SkillLockGuard(repository, skillService);
         GovernanceService governanceService = new GovernanceService(repository);
         RateLimitMiddleware rateLimitMiddleware = new RateLimitMiddleware(Duration.ofMillis(1000));
         PlanStore planStore = new JsonFilePlanStore(projectService);
@@ -407,7 +409,8 @@ public final class ApplicationBootstrap {
                         memoryRecallMiddleware,
                         chatSessionRepository,
                         emailclawArtifactDeliveryTarget,
-                        modelRoutingService);
+                        modelRoutingService,
+                        skillLockGuard);
         ChatService chatService =
                 new ChatService(
                         repository,
@@ -418,13 +421,16 @@ public final class ApplicationBootstrap {
                         agentRuntimeDispatcher,
                         modelRoutingService);
         ExperienceReflectionService experienceReflectionService =
-                new ExperienceReflectionService(repository, skillService, modelRoutingService);
+                new ExperienceReflectionService(
+                        repository, skillService, modelRoutingService, skillLockGuard);
         EmailclawSkillCuratorService skillCuratorService =
                 new EmailclawSkillCuratorService(
                         repository,
                         providerService,
                         experienceReflectionService,
-                        modelRoutingService);
+                        modelRoutingService,
+                        skillService,
+                        skillLockGuard);
         MessagePipeline messagePipeline =
                 new MessagePipeline(
                         repository,

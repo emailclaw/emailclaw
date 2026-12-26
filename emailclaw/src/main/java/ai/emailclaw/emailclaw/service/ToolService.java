@@ -14,6 +14,9 @@ import ai.emailclaw.emailclaw.browser.BrowserSessionManager;
 import ai.emailclaw.emailclaw.model.McpClientInfo;
 import ai.emailclaw.emailclaw.model.ToolInfo;
 import ai.emailclaw.emailclaw.plugin.PluginRegistry;
+import ai.emailclaw.emailclaw.service.skill.GuardedProposeSkillTool;
+import ai.emailclaw.emailclaw.service.skill.GuardedSkillManageTool;
+import ai.emailclaw.emailclaw.service.skill.SkillGuardConfig;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.storage.ConfigManager;
 import ai.emailclaw.emailclaw.tools.BuiltInToolNames;
@@ -30,7 +33,9 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.mcp.McpClientBuilder;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.tool.ProposeSkillTool;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
+import io.agentscope.harness.agent.tool.SkillManageTool;
 import io.agentscope.harness.agent.tools.McpServerConfig;
 import io.agentscope.harness.agent.tools.McpServerRegistrar;
 import io.agentscope.harness.agent.tools.McpServerRegistrationResult;
@@ -239,6 +244,27 @@ public class ToolService {
             Toolkit originalToolkit,
             ToolRuntimeContext context,
             ShellToolConfig shellToolConfig) {
+        reconcileAgentToolkit(agentToolkit, originalToolkit, context, shellToolConfig, null);
+    }
+
+    /**
+     * Reconciles the agent toolkit after HarnessAgent construction with optional policy-aware
+     * shell tool override and manual skill-lock tool wrappers.
+     *
+     * @param agentToolkit active toolkit from the built agent
+     * @param originalToolkit source toolkit containing configured MCP tools before agent build
+     * @param context tool runtime context
+     * @param shellToolConfig optional shell execution configuration used to replace AgentScope's
+     *     default {@code execute} tool with {@link EmailclawShellExecuteTool}
+     * @param skillGuardConfig optional configuration used to wrap {@code skill_manage} and {@code
+     *     propose_skill} with user-lock enforcement
+     */
+    public void reconcileAgentToolkit(
+            Toolkit agentToolkit,
+            Toolkit originalToolkit,
+            ToolRuntimeContext context,
+            ShellToolConfig shellToolConfig,
+            SkillGuardConfig skillGuardConfig) {
         if (agentToolkit == null) {
             return;
         }
@@ -314,6 +340,42 @@ public class ToolService {
             LOGGER.info(
                     "Removed unbounded default memory_save/memory_get tools in favor of"
                             + " hard-budgeted Emailclaw MemoryTools.");
+        }
+
+        if (skillGuardConfig != null
+                && skillGuardConfig.lockGuard() != null
+                && skillGuardConfig.agentId() != null) {
+            AgentTool skillManageTool = agentToolkit.getTool(SkillManageTool.NAME);
+            if (skillManageTool != null && !(skillManageTool instanceof GuardedSkillManageTool)) {
+                agentToolkit.removeTool(SkillManageTool.NAME);
+                agentToolkit.registerAgentTool(
+                        new GuardedSkillManageTool(
+                                skillManageTool,
+                                skillGuardConfig.lockGuard(),
+                                skillGuardConfig.agentId(),
+                                skillGuardConfig.actorName(),
+                                skillGuardConfig.auditLog()));
+                LOGGER.log(
+                        Level.INFO,
+                        "Wrapped skill_manage with GuardedSkillManageTool for agent={0}",
+                        skillGuardConfig.agentId());
+            }
+            AgentTool proposeSkillTool = agentToolkit.getTool(ProposeSkillTool.NAME);
+            if (proposeSkillTool != null
+                    && !(proposeSkillTool instanceof GuardedProposeSkillTool)) {
+                agentToolkit.removeTool(ProposeSkillTool.NAME);
+                agentToolkit.registerAgentTool(
+                        new GuardedProposeSkillTool(
+                                proposeSkillTool,
+                                skillGuardConfig.lockGuard(),
+                                skillGuardConfig.agentId(),
+                                skillGuardConfig.actorName(),
+                                skillGuardConfig.auditLog()));
+                LOGGER.log(
+                        Level.INFO,
+                        "Wrapped propose_skill with GuardedProposeSkillTool for agent={0}",
+                        skillGuardConfig.agentId());
+            }
         }
     }
 

@@ -80,6 +80,7 @@ public class ExperienceReflectionService implements AutoCloseable {
     private final AppContext appContext;
     private final SkillService skillService;
     private final ModelRoutingService modelRoutingService;
+    private final SkillLockGuard skillLockGuard;
     private final ExecutorService executor;
 
     /**
@@ -89,16 +90,28 @@ public class ExperienceReflectionService implements AutoCloseable {
      * @param skillService skill management service
      */
     public ExperienceReflectionService(AppContext appContext, SkillService skillService) {
-        this(appContext, skillService, null);
+        this(appContext, skillService, null, null);
     }
 
     public ExperienceReflectionService(
             AppContext appContext,
             SkillService skillService,
             ModelRoutingService modelRoutingService) {
+        this(appContext, skillService, modelRoutingService, null);
+    }
+
+    public ExperienceReflectionService(
+            AppContext appContext,
+            SkillService skillService,
+            ModelRoutingService modelRoutingService,
+            SkillLockGuard skillLockGuard) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.skillService = Objects.requireNonNull(skillService, "skillService must not be null");
         this.modelRoutingService = modelRoutingService;
+        this.skillLockGuard =
+                skillLockGuard != null
+                        ? skillLockGuard
+                        : new SkillLockGuard(this.appContext, this.skillService);
         this.executor =
                 Executors.newSingleThreadExecutor(
                         r -> {
@@ -245,6 +258,14 @@ public class ExperienceReflectionService implements AutoCloseable {
             if (draft == null || draft.getName() == null) {
                 continue;
             }
+            if (skillService.isSkillLocked(agentId, draft.getName())) {
+                LOGGER.log(
+                        Level.INFO,
+                        "Skipped auto-promoting draft skill ''{0}'' for agent={1} because live"
+                                + " skill is locked by user",
+                        new Object[] {draft.getName(), agentId});
+                continue;
+            }
             SkillPromoter.PromotionResult res =
                     promoter.promote(draft.getName(), "emailclaw-auto-promoter", ctx).block();
             if (res != null && res.status() == SkillPromoter.PromotionResult.Status.APPROVED) {
@@ -311,15 +332,34 @@ public class ExperienceReflectionService implements AutoCloseable {
             SkillAuditLog auditLog = new SkillAuditLog(fs, wsManager);
             SkillManageTool skillManageTool =
                     new SkillManageTool(mainRepo, draftsRepo, smConfig, usageStore, auditLog);
+            GuardedSkillManageTool guardedSkillManageTool =
+                    new GuardedSkillManageTool(
+                            skillManageTool,
+                            skillLockGuard,
+                            agentId,
+                            "hermes-skill-reflector",
+                            auditLog);
+            GuardedProposeSkillTool guardedProposeSkillTool =
+                    new GuardedProposeSkillTool(
+                            new ProposeSkillTool(skillManageTool),
+                            skillLockGuard,
+                            agentId,
+                            "hermes-skill-reflector",
+                            auditLog);
 
             Toolkit toolkit = new Toolkit();
-            toolkit.registerAgentTool(skillManageTool);
-            toolkit.registerAgentTool(new ProposeSkillTool(skillManageTool));
+            toolkit.registerAgentTool(guardedSkillManageTool);
+            toolkit.registerAgentTool(guardedProposeSkillTool);
 
             String existingSkills =
                     mainRepo.getAllSkills(RuntimeContext.empty()).stream()
                             .map(AgentSkill::getName)
                             .sorted()
+                            .map(
+                                    name ->
+                                            skillService.isSkillLocked(agentId, name)
+                                                    ? name + " [LOCKED - DO NOT MODIFY]"
+                                                    : name)
                             .reduce((a, b) -> a + ", " + b)
                             .orElse("(none)");
 
@@ -332,12 +372,15 @@ public class ExperienceReflectionService implements AutoCloseable {
                     Rules:
                     1. Only create or patch a skill if the turn contains a REUSABLE, NON-TRIVIAL workflow,
                        SOP, troubleshooting sequence, or explicit user procedural rule.
-                    2. If an existing skill matches the domain and needs a fix or improvement, call
+                    2. If an existing UNLOCKED skill matches the domain and needs a fix or improvement, call
                        `skill_manage` with action="patch" or action="edit".
                     3. If a genuinely new reusable procedure was established, call `skill_manage`
                        with action="create" (valid lowercase-hyphen name, YAML frontmatter with name and description,
                        and step-by-step markdown body).
                     4. If nothing warrants a reusable skill update, reply with "NO_SKILL_ACTION" without calling tools.
+                    5. NEVER call edit, patch, write_file, remove_file, or delete on any skill marked
+                       `[LOCKED - DO NOT MODIFY]`. If a locked skill could be improved, create a separate
+                       proposal named `<name>-proposed` or reply with "NO_SKILL_ACTION".
                     """
                             .formatted(existingSkills);
 

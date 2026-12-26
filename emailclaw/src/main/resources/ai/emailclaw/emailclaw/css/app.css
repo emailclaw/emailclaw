@@ -204,6 +204,20 @@
   -fx-font-size: 11px;
 }
 
+.lifecycle-locked {
+  -fx-background-color: #ede9fe;
+  -fx-text-fill: #5b21b6;
+  -fx-padding: 2 8;
+  -fx-background-radius: 4;
+  -fx-font-weight: 600;
+  -fx-font-size: 11px;
+}
+
+.card-locked {
+  -fx-border-color: #8b5cf6;
+  -fx-border-width: 1.5;
+}
+
 .telemetry-meta {
   -fx-text-fill: #6b7280;
   -fx-font-size: 11px;

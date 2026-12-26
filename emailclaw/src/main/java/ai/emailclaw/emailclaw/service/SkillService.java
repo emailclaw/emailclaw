@@ -15,18 +15,26 @@ import ai.emailclaw.emailclaw.model.SkillInfo;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.util.FileNameUtils;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
 import io.agentscope.harness.agent.skill.curator.SkillUsageRecord;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
@@ -105,7 +113,10 @@ public class SkillService {
                                                                     : 0,
                                                             rec != null && rec.lastUsedAt() != null
                                                                     ? rec.lastUsedAt().toString()
-                                                                    : "");
+                                                                    : "",
+                                                            false,
+                                                            "",
+                                                            "");
                                             combined.put(name, enriched);
                                         }
                                     }
@@ -139,12 +150,17 @@ public class SkillService {
                     0,
                     0,
                     0,
-                    "");
+                    "",
+                    info.locked(),
+                    info.lockedAt(),
+                    info.lockReason());
         }
         String state = rec.state() != null ? rec.state().name() : (info.enabled() ? "ACTIVE" : "");
         boolean enabled = info.enabled();
+        boolean locked = info.locked() || rec.pinned();
         if ("ARCHIVED".equalsIgnoreCase(state)) {
             enabled = false;
+            locked = false;
         }
         return new SkillInfo(
                 info.name(),
@@ -164,7 +180,10 @@ public class SkillService {
                 (int) rec.useCount(),
                 (int) rec.viewCount(),
                 (int) rec.patchCount(),
-                rec.lastUsedAt() != null ? rec.lastUsedAt().toString() : "");
+                rec.lastUsedAt() != null ? rec.lastUsedAt().toString() : "",
+                locked,
+                info.lockedAt(),
+                info.lockReason());
     }
 
     public List<SkillInfo> listSkillPool() {
@@ -260,6 +279,7 @@ public class SkillService {
         if (!Files.isDirectory(oldDir)) {
             throw new IllegalArgumentException("Skill not found: " + oldName);
         }
+        SkillInfo previous = readSkillInfo(oldDir, false);
         String newName = normalizeSkillName(updated.name());
         if (newName == null || newName.isBlank()) {
             throw new IllegalArgumentException("Skill name is required");
@@ -277,8 +297,25 @@ public class SkillService {
                 Files.createDirectories(newDir.getParent());
                 Files.move(oldDir, newDir);
             }
-            Files.writeString(
-                    newDir.resolve("SKILL.md"), updated.content() == null ? "" : updated.content());
+            String content = updated.content() == null ? "" : updated.content();
+            Files.writeString(newDir.resolve("SKILL.md"), content);
+            boolean locked = updated.locked();
+            String lockedAt = "";
+            String lockReason = "";
+            String lockedContentSha256 = "";
+            if (locked) {
+                if (updated.lockedAt() != null && !updated.lockedAt().isBlank()) {
+                    lockedAt = updated.lockedAt().trim();
+                } else if (previous != null
+                        && previous.lockedAt() != null
+                        && !previous.lockedAt().isBlank()) {
+                    lockedAt = previous.lockedAt().trim();
+                } else {
+                    lockedAt = Instant.now().toString();
+                }
+                lockReason = updated.lockReason() == null ? "" : updated.lockReason().trim();
+                lockedContentSha256 = sha256Hex(content);
+            }
             writeMeta(
                     newDir,
                     updated.enabled(),
@@ -286,13 +323,68 @@ public class SkillService {
                     updated.tags(),
                     updated.config(),
                     updated.source(),
-                    updated.installedFrom());
+                    updated.installedFrom(),
+                    locked,
+                    lockedAt,
+                    lockReason,
+                    lockedContentSha256);
+
+            String canonicalOldName = canonicalSkillName(oldName);
+            String canonicalNewName = canonicalSkillName(newName);
+            Path workspace = repository.workspaceFor(agentId);
+            SkillUsageStore usageStore = new SkillUsageStore(new LocalFilesystem(workspace));
+            syncUsageStoreAfterSave(usageStore, canonicalOldName, canonicalNewName, locked);
             LOGGER.log(
                     Level.INFO,
-                    "Saved Skill successfully: agent={0}, old={1}, new={2}",
-                    new Object[] {agentId, oldName, newName});
+                    "Saved Skill successfully: agent={0}, old={1}, new={2}, locked={3}",
+                    new Object[] {agentId, oldName, newName, locked});
         } catch (IOException e) {
             throw new RuntimeException("Failed to save skill", e);
+        }
+    }
+
+    private void syncUsageStoreAfterSave(
+            SkillUsageStore usageStore, String oldName, String newName, boolean locked) {
+        if (!oldName.equals(newName)) {
+            SkillUsageRecord oldRec = usageStore.get(oldName).orElse(null);
+            if (oldRec != null) {
+                Map<String, SkillUsageRecord> all = new LinkedHashMap<>(usageStore.load());
+                SkillUsageRecord.State targetState =
+                        (locked && oldRec.state() == SkillUsageRecord.State.STALE)
+                                ? SkillUsageRecord.State.ACTIVE
+                                : oldRec.state();
+                all.put(
+                        newName,
+                        new SkillUsageRecord(
+                                oldRec.createdBy(),
+                                oldRec.useCount(),
+                                oldRec.viewCount(),
+                                oldRec.patchCount(),
+                                oldRec.lastUsedAt(),
+                                oldRec.lastViewedAt(),
+                                oldRec.lastPatchedAt(),
+                                oldRec.createdAt(),
+                                targetState,
+                                locked,
+                                oldRec.archivedAt(),
+                                oldRec.promotedAt(),
+                                oldRec.promotedBy(),
+                                oldRec.sourceSessionId(),
+                                oldRec.environments()));
+                all.remove(oldName);
+                usageStore.save(all);
+                return;
+            }
+            usageStore.setPinned(newName, locked);
+            usageStore.forget(oldName);
+            return;
+        }
+        usageStore.setPinned(newName, locked);
+        if (locked) {
+            usageStore
+                    .get(newName)
+                    .filter(rec -> rec.state() == SkillUsageRecord.State.STALE)
+                    .ifPresent(rec -> usageStore.setState(newName, SkillUsageRecord.State.ACTIVE));
         }
     }
 
@@ -396,6 +488,10 @@ public class SkillService {
             throw new IllegalArgumentException("Skill not found: " + skillName);
         }
         SkillInfo current = readSkillInfo(skillDir, false);
+        String lockedSha =
+                current.locked()
+                        ? sha256Hex(current.content() == null ? "" : current.content())
+                        : "";
         writeMeta(
                 skillDir,
                 enabled,
@@ -403,12 +499,273 @@ public class SkillService {
                 current.tags(),
                 current.config(),
                 current.source(),
-                current.installedFrom());
+                current.installedFrom(),
+                current.locked(),
+                current.lockedAt(),
+                current.lockReason(),
+                lockedSha);
         if (enabled) {
             Path workspace = repository.workspaceFor(agentId);
             LocalFilesystem fs = new LocalFilesystem(workspace);
             SkillUsageStore usageStore = new SkillUsageStore(fs);
             usageStore.setState(skillName, SkillUsageRecord.State.ACTIVE);
+        }
+    }
+
+    /**
+     * Locks or unlocks a workspace skill without a reason string.
+     *
+     * @param agentId agent identifier
+     * @param skillName canonical or directory skill name
+     * @param locked {@code true} to block autonomous Agent modifications, {@code false} to allow
+     */
+    public void setSkillLocked(String agentId, String skillName, boolean locked) {
+        setSkillLocked(agentId, skillName, locked, "");
+    }
+
+    /**
+     * Locks or unlocks a workspace skill as an explicit human-control action.
+     *
+     * <p>Persists the authoritative lock flag in {@code .emailclaw-skill.json}, mirrors it to
+     * {@link SkillUsageStore#setPinned(String, boolean)}, reactivates {@code STALE} skills when
+     * locked, and records an entry in {@link SkillAuditLog}.
+     *
+     * @param agentId agent identifier
+     * @param skillName canonical or directory skill name
+     * @param locked {@code true} to lock, {@code false} to unlock
+     * @param reason optional human-provided reason stored when locking
+     */
+    public void setSkillLocked(String agentId, String skillName, boolean locked, String reason) {
+        if (skillName == null || skillName.isBlank()) {
+            throw new IllegalArgumentException("Skill name is required");
+        }
+        Path skillsRoot = repository.skillsForWorkspace(agentId);
+        Path skillDir = resolveSkillDir(skillsRoot, skillName.trim());
+        if (!Files.isDirectory(skillDir)) {
+            throw new IllegalArgumentException(
+                    "Skill not found (restore archived skills before locking): " + skillName);
+        }
+        SkillInfo current = readSkillInfo(skillDir, false);
+        if (current == null) {
+            throw new IllegalArgumentException("Skill SKILL.md missing: " + skillName);
+        }
+        String canonicalName = current.name();
+        String lockedAt = locked ? Instant.now().toString() : "";
+        String cleanReason = locked && reason != null ? reason.trim() : "";
+        String contentSha =
+                locked ? sha256Hex(current.content() == null ? "" : current.content()) : "";
+
+        writeMeta(
+                skillDir,
+                current.enabled(),
+                current.channels(),
+                current.tags(),
+                current.config(),
+                current.source(),
+                current.installedFrom(),
+                locked,
+                lockedAt,
+                cleanReason,
+                contentSha);
+
+        Path workspace = repository.workspaceFor(agentId);
+        LocalFilesystem fs = new LocalFilesystem(workspace);
+        SkillUsageStore usageStore = new SkillUsageStore(fs);
+        usageStore.setPinned(canonicalName, locked);
+        if (locked) {
+            usageStore
+                    .get(canonicalName)
+                    .filter(rec -> rec.state() == SkillUsageRecord.State.STALE)
+                    .ifPresent(
+                            rec ->
+                                    usageStore.setState(
+                                            canonicalName, SkillUsageRecord.State.ACTIVE));
+        }
+
+        WorkspaceManager wsManager = new WorkspaceManager(workspace, fs);
+        SkillAuditLog auditLog = new SkillAuditLog(fs, wsManager);
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (!cleanReason.isBlank()) {
+            extra.put("reason", cleanReason);
+        }
+        auditLog.append(
+                new SkillAuditLog.Entry(
+                        Instant.now(),
+                        "user",
+                        locked ? "lock" : "unlock",
+                        canonicalName,
+                        locked ? "LOCKED" : "UNLOCKED",
+                        null,
+                        null,
+                        locked ? contentSha : null,
+                        null,
+                        extra.isEmpty() ? null : extra));
+
+        LOGGER.log(
+                Level.INFO,
+                "Updated skill lock state: agent={0}, skill={1}, locked={2}, reason={3}",
+                new Object[] {agentId, canonicalName, locked, cleanReason});
+    }
+
+    /**
+     * Batch-locks or unlocks multiple skills, collecting per-skill error messages without aborting
+     * the remaining items.
+     */
+    public Map<String, String> setSkillsLocked(
+            String agentId, List<String> skillNames, boolean locked) {
+        Map<String, String> errors = new LinkedHashMap<>();
+        for (String skillName : skillNames) {
+            try {
+                setSkillLocked(agentId, skillName, locked);
+            } catch (Exception e) {
+                errors.put(skillName, e.getMessage());
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * Performs a real-time fail-closed lock check against disk metadata and {@link SkillUsageStore}.
+     *
+     * <p>Returns {@code true} if either {@code .emailclaw-skill.json} has {@code locked=true} or
+     * {@code skills/.usage.json} has {@code pinned=true}.
+     */
+    public boolean isSkillLocked(String agentId, String skillName) {
+        if (skillName == null || skillName.isBlank()) {
+            return false;
+        }
+        String trimmed = skillName.trim();
+        String canonicalName = canonicalSkillName(trimmed);
+        Path skillsRoot = repository.skillsForWorkspace(agentId).toAbsolutePath().normalize();
+
+        List<Path> candidateDirs = new ArrayList<>(resolveSkillDirs(skillsRoot, canonicalName));
+        Path exact = skillsRoot.resolve(trimmed).normalize();
+        if (exact.startsWith(skillsRoot)
+                && Files.isDirectory(exact)
+                && !candidateDirs.contains(exact)) {
+            candidateDirs.add(exact);
+        }
+        for (Path dir : candidateDirs) {
+            if (isMetaFileLocked(dir)) {
+                return true;
+            }
+        }
+
+        Path workspace = repository.workspaceFor(agentId);
+        SkillUsageStore usageStore = new SkillUsageStore(new LocalFilesystem(workspace));
+        if (usageStore.get(canonicalName).map(SkillUsageRecord::pinned).orElse(false)) {
+            return true;
+        }
+        return !trimmed.equals(canonicalName)
+                && usageStore.get(trimmed).map(SkillUsageRecord::pinned).orElse(false);
+    }
+
+    /**
+     * Looks up a single live workspace skill with enriched usage and lock state without scanning
+     * unrelated skills.
+     */
+    public Optional<SkillInfo> findWorkspaceSkillMeta(String agentId, String skillName) {
+        if (skillName == null || skillName.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmed = skillName.trim();
+        String canonicalName = canonicalSkillName(trimmed);
+        Path skillsRoot = repository.skillsForWorkspace(agentId).toAbsolutePath().normalize();
+        Path dir = resolveSkillDir(skillsRoot, canonicalName);
+        if (!dir.startsWith(skillsRoot) || !Files.isDirectory(dir)) {
+            dir = skillsRoot.resolve(trimmed).normalize();
+        }
+        SkillInfo info =
+                dir.startsWith(skillsRoot) && Files.isDirectory(dir)
+                        ? readSkillInfo(dir, false)
+                        : null;
+        if (info == null) {
+            return Optional.empty();
+        }
+        Path workspace = repository.workspaceFor(agentId);
+        SkillUsageStore usageStore = new SkillUsageStore(new LocalFilesystem(workspace));
+        SkillUsageRecord rec =
+                usageStore.get(info.name()).orElseGet(() -> usageStore.get(trimmed).orElse(null));
+        return Optional.of(enrichSkillWithUsage(info, rec));
+    }
+
+    /**
+     * Returns all non-archived workspace skills that are currently locked, sorted by name.
+     */
+    public List<SkillInfo> listLockedSkills(String agentId) {
+        return listWorkspaceSkills(agentId).stream()
+                .filter(s -> s.locked() && !"ARCHIVED".equalsIgnoreCase(s.lifecycleState()))
+                .toList();
+    }
+
+    /**
+     * Resolves all normalized absolute directory paths under {@code skills/} (including {@code
+     * -en}/{@code -zh} variants) belonging to currently locked skills.
+     */
+    public List<Path> resolveLockedSkillDirs(String agentId) {
+        Path skillsRoot = repository.skillsForWorkspace(agentId).toAbsolutePath().normalize();
+        if (!Files.isDirectory(skillsRoot)) {
+            return List.of();
+        }
+        Path workspace = repository.workspaceFor(agentId);
+        Map<String, SkillUsageRecord> usageMap =
+                new SkillUsageStore(new LocalFilesystem(workspace)).load();
+        List<Path> lockedDirs = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(skillsRoot)) {
+            stream.filter(Files::isDirectory)
+                    .forEach(
+                            dir -> {
+                                String dirName = dir.getFileName().toString();
+                                if (dirName.startsWith(".") || dirName.startsWith("_")) {
+                                    return;
+                                }
+                                String canonical = canonicalSkillName(dirName);
+                                SkillInfo info = readSkillInfo(dir, false);
+                                String effectiveName = info != null ? info.name() : canonical;
+                                boolean metaLocked =
+                                        (info != null && info.locked()) || isMetaFileLocked(dir);
+                                boolean usagePinned =
+                                        Optional.ofNullable(usageMap.get(effectiveName))
+                                                        .map(SkillUsageRecord::pinned)
+                                                        .orElse(false)
+                                                || Optional.ofNullable(usageMap.get(dirName))
+                                                        .map(SkillUsageRecord::pinned)
+                                                        .orElse(false);
+                                if (metaLocked || usagePinned) {
+                                    lockedDirs.add(dir.toAbsolutePath().normalize());
+                                }
+                            });
+        } catch (IOException e) {
+            LOGGER.log(Level.FINE, "Failed to scan locked skill directories for " + agentId, e);
+        }
+        return lockedDirs;
+    }
+
+    /**
+     * Mirrors all {@code .emailclaw-skill.json} lock flags into {@link SkillUsageStore#setPinned}
+     * before background Curator passes run so Phase-1 transitions never touch locked skills.
+     */
+    public void syncLockedStateToUsageStore(String agentId, SkillUsageStore usageStore) {
+        if (usageStore == null) {
+            return;
+        }
+        Path skillsRoot = repository.skillsForWorkspace(agentId).toAbsolutePath().normalize();
+        if (!Files.isDirectory(skillsRoot)) {
+            return;
+        }
+        for (SkillInfo skill : listSkillsFromDir(skillsRoot, false)) {
+            if (!skill.locked()) {
+                continue;
+            }
+            boolean alreadyPinned =
+                    usageStore.get(skill.name()).map(SkillUsageRecord::pinned).orElse(false);
+            if (!alreadyPinned) {
+                usageStore.setPinned(skill.name(), true);
+                LOGGER.log(
+                        Level.INFO,
+                        "Synced lock flag to SkillUsageStore.pinned=true: agent={0}, skill={1}",
+                        new Object[] {agentId, skill.name()});
+            }
         }
     }
 
@@ -560,7 +917,10 @@ public class SkillService {
                             info.useCount(),
                             info.viewCount(),
                             info.patchCount(),
-                            info.lastUsedAt());
+                            info.lastUsedAt(),
+                            false,
+                            "",
+                            "");
         }
         return info;
     }
@@ -581,6 +941,9 @@ public class SkillService {
         List<String> channels = info.channels();
         List<String> tags = info.tags();
         Map<String, Object> config = info.config();
+        boolean locked = info.locked();
+        String lockedAt = info.lockedAt();
+        String lockReason = info.lockReason();
 
         Object enabledObj = payload.get("enabled");
         if (enabledObj instanceof Boolean b) {
@@ -609,6 +972,18 @@ public class SkillService {
         if (installedFromObj instanceof String ifr) {
             installedFrom = ifr;
         }
+        Object lockedObj = payload.get("locked");
+        if (lockedObj instanceof Boolean b) {
+            locked = b;
+        }
+        Object lockedAtObj = payload.get("lockedAt");
+        if (lockedAtObj instanceof String s) {
+            lockedAt = s;
+        }
+        Object lockReasonObj = payload.get("lockReason");
+        if (lockReasonObj instanceof String s) {
+            lockReason = s;
+        }
         return new SkillInfo(
                 name,
                 title,
@@ -622,7 +997,15 @@ public class SkillService {
                 updatedAt,
                 channels,
                 tags,
-                config);
+                config,
+                "",
+                0,
+                0,
+                0,
+                "",
+                locked,
+                locked ? lockedAt : "",
+                locked ? lockReason : "");
     }
 
     private void writeMeta(
@@ -633,8 +1016,47 @@ public class SkillService {
             Map<String, Object> config,
             String source,
             String installedFrom) {
+        writeMeta(
+                skillDir,
+                enabled,
+                channels,
+                tags,
+                config,
+                source,
+                installedFrom,
+                false,
+                "",
+                "",
+                "");
+    }
+
+    private void writeMeta(
+            Path skillDir,
+            boolean enabled,
+            List<String> channels,
+            List<String> tags,
+            Map<String, Object> config,
+            String source,
+            String installedFrom,
+            boolean locked,
+            String lockedAt,
+            String lockReason,
+            String lockedContentSha256) {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("enabled", enabled);
+        meta.put("locked", locked);
+        if (locked) {
+            if (lockedAt != null && !lockedAt.isBlank()) {
+                meta.put("lockedAt", lockedAt);
+            }
+            meta.put("lockedBy", "user");
+            if (lockReason != null && !lockReason.isBlank()) {
+                meta.put("lockReason", lockReason);
+            }
+            if (lockedContentSha256 != null && !lockedContentSha256.isBlank()) {
+                meta.put("lockedContentSha256", lockedContentSha256);
+            }
+        }
         meta.put("channels", channels == null || channels.isEmpty() ? List.of("all") : channels);
         meta.put("tags", tags == null ? List.of() : tags);
         meta.put("config", config == null ? Map.of() : config);
@@ -648,6 +1070,31 @@ public class SkillService {
         JSON.writerWithDefaultPrettyPrinter()
                 .writeValue(skillDir.resolve(META_FILE).toFile(), meta);
         LOGGER.info("META_FILE write successfully.");
+    }
+
+    private boolean isMetaFileLocked(Path skillDir) {
+        Path meta = skillDir.resolve(META_FILE);
+        if (!Files.isRegularFile(meta)) {
+            return false;
+        }
+        try {
+            Map<?, ?> payload = JSON.readValue(meta.toFile(), Map.class);
+            Object lockedObj = payload.get("locked");
+            return lockedObj instanceof Boolean b && b;
+        } catch (Exception e) {
+            LOGGER.log(Level.FINE, "Failed to parse meta lock flag for " + skillDir, e);
+            return false;
+        }
+    }
+
+    private static String sha256Hex(String content) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(content.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", e);
+        }
     }
 
     private Path resolveSkillDir(Path root, String skillName) {

@@ -97,7 +97,7 @@ public class SlashCommandHandler {
             case "/session" -> handleSession(tokens, currentAgent, currentSession, sessionConsumer);
             case "/agent" -> handleAgent(tokens, currentAgent, agentConsumer);
             case "/model" -> handleModel(tokens, currentAgent, currentSession);
-            case "/skills" -> handleSkills(currentAgent);
+            case "/skills" -> handleSkills(tokens, currentAgent);
             case "/plan" -> handlePlan(currentSession);
             case "/history" -> handleHistory(tokens, currentAgent, currentSession);
             case "/clear" -> handleClear();
@@ -191,11 +191,9 @@ public class SlashCommandHandler {
                                 "                 Clear session model overrides (inherit"
                                         + " Agent/Global defaults)\n")
                         .style(CliTheme.STYLE_BOLD_CYAN)
-                        .append("  /skills")
+                        .append("  /skills [lock|unlock <name> [reason]]")
                         .style(CliTheme.STYLE_DIM)
-                        .append(
-                                "                          Inspect active workspace and pool"
-                                        + " skills\n")
+                        .append("  Inspect, lock, or unlock workspace skills\n")
                         .style(CliTheme.STYLE_BOLD_CYAN)
                         .append("  /plan")
                         .style(CliTheme.STYLE_DIM)
@@ -742,8 +740,63 @@ public class SlashCommandHandler {
         writer.flush();
     }
 
-    private void handleSkills(AgentInfo currentAgent) {
+    private void handleSkills(String[] tokens, AgentInfo currentAgent) {
         SkillService skillService = bootstrapResult.skillService();
+        String sub = tokens.length > 1 ? tokens[1].toLowerCase() : "list";
+        if ("lock".equals(sub) || "unlock".equals(sub)) {
+            if (currentAgent == null) {
+                writer.println("No active agent.");
+                writer.flush();
+                return;
+            }
+            if (tokens.length < 3) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append("Usage: /skills ")
+                                .append(sub)
+                                .append(" <skillName>")
+                                .append("lock".equals(sub) ? " [reason]" : "")
+                                .toAnsi());
+                writer.flush();
+                return;
+            }
+            String skillName = tokens[2].trim();
+            boolean lock = "lock".equals(sub);
+            String reason =
+                    lock && tokens.length > 3
+                            ? String.join(" ", Arrays.copyOfRange(tokens, 3, tokens.length))
+                            : "";
+            try {
+                skillService.setSkillLocked(currentAgent.getId(), skillName, lock, reason);
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_GREEN)
+                                .append(lock ? "Locked skill: " : "Unlocked skill: ")
+                                .style(CliTheme.STYLE_DEFAULT)
+                                .append(skillName)
+                                .append(
+                                        lock && !reason.isBlank()
+                                                ? " (reason: " + reason + ")"
+                                                : "")
+                                .toAnsi());
+            } catch (Exception e) {
+                writer.println(
+                        new AttributedStringBuilder()
+                                .style(CliTheme.STYLE_BOLD_RED)
+                                .append("Failed to ")
+                                .append(sub)
+                                .append(" skill '")
+                                .append(skillName)
+                                .append("': ")
+                                .append(e.getMessage() == null ? "unknown error" : e.getMessage())
+                                .toAnsi());
+            }
+            writer.println();
+            writer.flush();
+            return;
+        }
+
         writer.println(CliTheme.formatHeader("Agent Skills"));
 
         if (currentAgent != null) {
@@ -760,12 +813,23 @@ public class SlashCommandHandler {
                 writer.println("    (No workspace-specific skills configured)");
             } else {
                 for (SkillInfo s : workspaceSkills) {
+                    String state =
+                            s.lifecycleState() == null || s.lifecycleState().isBlank()
+                                    ? "ACTIVE"
+                                    : s.lifecycleState().toUpperCase();
+                    String lockLabel = s.locked() ? ", LOCKED" : "";
+                    String reasonSuffix =
+                            s.locked() && !s.lockReason().isBlank() ? " - " + s.lockReason() : "";
                     writer.println(
                             "    - "
                                     + s.name()
                                     + " ("
                                     + (s.enabled() ? "enabled" : "disabled")
-                                    + ")");
+                                    + ", "
+                                    + state
+                                    + lockLabel
+                                    + ")"
+                                    + reasonSuffix);
                 }
             }
         }

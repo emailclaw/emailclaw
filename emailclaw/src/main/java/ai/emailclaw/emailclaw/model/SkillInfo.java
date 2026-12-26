@@ -36,10 +36,61 @@ public record SkillInfo(
         int useCount,
         int viewCount,
         int patchCount,
-        String lastUsedAt) {
+        String lastUsedAt,
+        boolean locked,
+        String lockedAt,
+        String lockReason) {
 
     /**
-     * Backward-compatible constructor for basic skill metadata without runtime telemetry.
+     * Backward-compatible constructor for skill metadata with runtime telemetry but without lock
+     * state.
+     */
+    public SkillInfo(
+            String name,
+            String title,
+            String description,
+            String content,
+            String source,
+            String installedFrom,
+            String storageName,
+            boolean builtIn,
+            boolean enabled,
+            String updatedAt,
+            List<String> channels,
+            List<String> tags,
+            Map<String, Object> config,
+            String lifecycleState,
+            int useCount,
+            int viewCount,
+            int patchCount,
+            String lastUsedAt) {
+        this(
+                name,
+                title,
+                description,
+                content,
+                source,
+                installedFrom,
+                storageName,
+                builtIn,
+                enabled,
+                updatedAt,
+                channels,
+                tags,
+                config,
+                lifecycleState,
+                useCount,
+                viewCount,
+                patchCount,
+                lastUsedAt,
+                false,
+                "",
+                "");
+    }
+
+    /**
+     * Backward-compatible constructor for basic skill metadata without runtime telemetry or lock
+     * state.
      */
     public SkillInfo(
             String name,
@@ -73,6 +124,9 @@ public record SkillInfo(
                 0,
                 0,
                 0,
+                "",
+                false,
+                "",
                 "");
     }
 
@@ -90,5 +144,7 @@ public record SkillInfo(
         if (config == null) config = new LinkedHashMap<>();
         if (lifecycleState == null) lifecycleState = "";
         if (lastUsedAt == null) lastUsedAt = "";
+        if (lockedAt == null) lockedAt = "";
+        if (lockReason == null) lockReason = "";
     }
 }
