@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -145,6 +146,29 @@ public class EmailclawShellExecuteTool {
                         "Shell working_directory={0} matches default projectRoot={1}; omitting cd"
                                 + " prefix",
                         new Object[] {workingDirectory, config.projectRoot()});
+            }
+        }
+
+        if (config.skillLockGuard() != null && config.agentId() != null) {
+            Optional<String> lockViolation =
+                    config.skillLockGuard()
+                            .checkProtectedShellCommand(
+                                    config.agentId(),
+                                    config.projectRoot(),
+                                    command,
+                                    workingDirectory);
+            if (lockViolation.isPresent()) {
+                config.skillLockGuard()
+                        .recordBlockedAttempt(
+                                config.agentId(),
+                                "shell_execute",
+                                workingDirectory == null || workingDirectory.isBlank()
+                                        ? "shell"
+                                        : workingDirectory,
+                                ShellExecuteTool.NAME,
+                                lockViolation.get(),
+                                null);
+                return "Error: " + lockViolation.get();
             }
         }
 

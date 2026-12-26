@@ -10,6 +10,7 @@
  */
 package ai.emailclaw.emailclaw.tools;
 
+import ai.emailclaw.emailclaw.service.skill.SkillLockGuard;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.nio.file.Path;
@@ -29,15 +30,30 @@ import java.util.Objects;
  *     directories
  * @param defaultTimeoutSeconds default shell command timeout in seconds when the LLM omits the
  *     {@code timeout} parameter
+ * @param skillLockGuard optional skill lock guard blocking shell mutations against locked skills
+ * @param agentId optional owning agent identifier paired with {@code skillLockGuard}
  */
 public record ShellToolConfig(
         AbstractSandboxFilesystem sandbox,
         Path projectRoot,
         PathPolicy pathPolicy,
-        int defaultTimeoutSeconds) {
+        int defaultTimeoutSeconds,
+        SkillLockGuard skillLockGuard,
+        String agentId) {
 
     /** Fallback default timeout in seconds when configured timeout is non-positive. */
     public static final int FALLBACK_TIMEOUT_SECONDS = 60;
+
+    /**
+     * Backward-compatible constructor without skill lock guard enforcement.
+     */
+    public ShellToolConfig(
+            AbstractSandboxFilesystem sandbox,
+            Path projectRoot,
+            PathPolicy pathPolicy,
+            int defaultTimeoutSeconds) {
+        this(sandbox, projectRoot, pathPolicy, defaultTimeoutSeconds, null, null);
+    }
 
     /**
      * Compact constructor validating non-null dependencies and normalizing immutable values.

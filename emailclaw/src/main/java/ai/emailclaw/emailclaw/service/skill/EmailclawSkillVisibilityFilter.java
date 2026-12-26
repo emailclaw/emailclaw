@@ -15,12 +15,14 @@ import ai.emailclaw.emailclaw.service.SkillService;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
 import io.agentscope.harness.agent.skill.curator.SkillCandidate;
 import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
 import io.agentscope.harness.agent.skill.curator.SkillSecurityScanner;
 import io.agentscope.harness.agent.skill.curator.SkillUsageRecord;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.skill.curator.SkillVisibilityFilter;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -142,6 +144,37 @@ public class EmailclawSkillVisibilityFilter implements SkillVisibilityFilter, Sk
         if (candidate == null) {
             return Mono.just(
                     new PromotionDecision.Reject("Null skill candidate", "emailclaw-gate"));
+        }
+        if (skillService.isSkillLocked(agentId, candidate.name())) {
+            LOGGER.log(
+                    Level.WARNING,
+                    "Rejected skill promotion for ''{0}'' because target skill is locked by user",
+                    candidate.name());
+            try {
+                LocalFilesystem fs = new LocalFilesystem(agentWorkspace);
+                WorkspaceManager wsManager = new WorkspaceManager(agentWorkspace, fs);
+                SkillAuditLog auditLog = new SkillAuditLog(fs, wsManager);
+                auditLog.append(
+                        new SkillAuditLog.Entry(
+                                Instant.now(),
+                                "emailclaw-lock-gate",
+                                "guardrail_block",
+                                candidate.name(),
+                                "BLOCKED_LOCKED",
+                                null,
+                                null,
+                                null,
+                                null,
+                                Map.of("action", "promote_draft")));
+            } catch (Exception e) {
+                LOGGER.log(Level.FINE, "Failed to append lock-gate audit entry", e);
+            }
+            return Mono.just(
+                    new PromotionDecision.Reject(
+                            "Target skill '"
+                                    + candidate.name()
+                                    + "' is locked by user; draft cannot overwrite a locked skill.",
+                            "emailclaw-lock-gate"));
         }
         SkillSecurityScanner.ScanResult scan = candidate.securityScan();
         if (scan != null && scan.verdict() == SkillSecurityScanner.Verdict.DANGEROUS) {

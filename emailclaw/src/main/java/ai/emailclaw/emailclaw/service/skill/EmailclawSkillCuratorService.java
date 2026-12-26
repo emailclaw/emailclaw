@@ -13,6 +13,7 @@ package ai.emailclaw.emailclaw.service.skill;
 import ai.emailclaw.emailclaw.model.AgentInfo;
 import ai.emailclaw.emailclaw.model.ProviderInfo;
 import ai.emailclaw.emailclaw.service.ProviderService;
+import ai.emailclaw.emailclaw.service.SkillService;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
 import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan.ResolvedModelSpec;
@@ -70,6 +71,8 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
     private final ProviderService providerService;
     private final ExperienceReflectionService reflectionService;
     private final ModelRoutingService modelRoutingService;
+    private final SkillService skillService;
+    private final SkillLockGuard skillLockGuard;
     private final ScheduledExecutorService scheduler;
 
     /**
@@ -83,7 +86,7 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             AppContext appContext,
             ProviderService providerService,
             ExperienceReflectionService reflectionService) {
-        this(appContext, providerService, reflectionService, null, true);
+        this(appContext, providerService, reflectionService, null, null, null, true);
     }
 
     public EmailclawSkillCuratorService(
@@ -91,7 +94,7 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             ProviderService providerService,
             ExperienceReflectionService reflectionService,
             ModelRoutingService modelRoutingService) {
-        this(appContext, providerService, reflectionService, modelRoutingService, true);
+        this(appContext, providerService, reflectionService, modelRoutingService, null, null, true);
     }
 
     public EmailclawSkillCuratorService(
@@ -100,12 +103,52 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             ExperienceReflectionService reflectionService,
             ModelRoutingService modelRoutingService,
             boolean startScheduler) {
+        this(
+                appContext,
+                providerService,
+                reflectionService,
+                modelRoutingService,
+                null,
+                null,
+                startScheduler);
+    }
+
+    public EmailclawSkillCuratorService(
+            AppContext appContext,
+            ProviderService providerService,
+            ExperienceReflectionService reflectionService,
+            ModelRoutingService modelRoutingService,
+            SkillService skillService,
+            SkillLockGuard skillLockGuard) {
+        this(
+                appContext,
+                providerService,
+                reflectionService,
+                modelRoutingService,
+                skillService,
+                skillLockGuard,
+                true);
+    }
+
+    public EmailclawSkillCuratorService(
+            AppContext appContext,
+            ProviderService providerService,
+            ExperienceReflectionService reflectionService,
+            ModelRoutingService modelRoutingService,
+            SkillService skillService,
+            SkillLockGuard skillLockGuard,
+            boolean startScheduler) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.providerService =
                 Objects.requireNonNull(providerService, "providerService must not be null");
         this.reflectionService =
                 Objects.requireNonNull(reflectionService, "reflectionService must not be null");
         this.modelRoutingService = modelRoutingService;
+        this.skillService = skillService != null ? skillService : new SkillService(this.appContext);
+        this.skillLockGuard =
+                skillLockGuard != null
+                        ? skillLockGuard
+                        : new SkillLockGuard(this.appContext, this.skillService);
         if (startScheduler) {
             this.scheduler =
                     Executors.newSingleThreadScheduledExecutor(
@@ -180,6 +223,7 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
 
         LocalFilesystem fs = new LocalFilesystem(workspace);
         SkillUsageStore usageStore = new SkillUsageStore(fs);
+        skillService.syncLockedStateToUsageStore(agentId, usageStore);
         WorkspaceSkillRepository mainRepo =
                 new WorkspaceSkillRepository(
                         fs, SkillManageConfig.DEFAULT_MAIN_DIR, "workspace-writable");
@@ -231,6 +275,9 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
                 continue;
             }
             String name = entry.getKey();
+            if (skillService.isSkillLocked(agentId, name)) {
+                continue;
+            }
             String prefix = name.split("[-_.]", 2)[0];
             clusters.computeIfAbsent(prefix, k -> new ArrayList<>()).add(name);
         }
@@ -242,6 +289,14 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             }
             String prefix = entry.getKey();
             String umbrellaName = prefix + "-umbrella";
+            if (skillService.isSkillLocked(agentId, umbrellaName)) {
+                LOGGER.log(
+                        Level.INFO,
+                        "Skipped umbrella consolidation for locked target skill ''{0}''"
+                                + " (agent={1})",
+                        new Object[] {umbrellaName, agentId});
+                continue;
+            }
             if (Files.exists(workspace.resolve("skills").resolve(umbrellaName))) {
                 continue;
             }
@@ -295,9 +350,16 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             SkillAuditLog auditLog = new SkillAuditLog(fs, wsManager);
             SkillManageTool skillManageTool =
                     new SkillManageTool(mainRepo, draftsRepo, smConfig, usageStore, auditLog);
+            GuardedSkillManageTool guardedSkillManageTool =
+                    new GuardedSkillManageTool(
+                            skillManageTool,
+                            skillLockGuard,
+                            agentId,
+                            "hermes-umbrella-consolidator",
+                            auditLog);
 
             Toolkit toolkit = new Toolkit();
-            toolkit.registerAgentTool(skillManageTool);
+            toolkit.registerAgentTool(guardedSkillManageTool);
 
             ReActAgent consolidator =
                     ReActAgent.builder()
@@ -326,7 +388,8 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
                             .block();
             Path umbrellaSkillMd =
                     workspace.resolve("skills").resolve(umbrellaName).resolve("SKILL.md");
-            if (!Files.isRegularFile(umbrellaSkillMd)) {
+            if (!Files.isRegularFile(umbrellaSkillMd)
+                    && !skillService.isSkillLocked(agentId, umbrellaName)) {
                 String body =
                         (reply != null
                                         && reply.getTextContent() != null
@@ -350,7 +413,9 @@ public class EmailclawSkillCuratorService implements AutoCloseable {
             if (Files.isRegularFile(umbrellaSkillMd)) {
                 EmailclawSkillVisibilityFilter.ensureSkillMetaFile(umbrellaSkillMd.getParent());
                 for (String member : members) {
-                    usageStore.setState(member, SkillUsageRecord.State.ARCHIVED);
+                    if (!skillService.isSkillLocked(agentId, member)) {
+                        usageStore.setState(member, SkillUsageRecord.State.ARCHIVED);
+                    }
                 }
             }
             LOGGER.log(

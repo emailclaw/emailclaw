@@ -30,6 +30,7 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonBar;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
@@ -73,6 +74,8 @@ public class SkillsView implements ViewPane {
     private final TextField tagFilter = new TextField();
 
     private final ComboBox<String> stateFilter = new ComboBox<>();
+
+    private final ComboBox<String> lockFilter = new ComboBox<>();
 
     public SkillsView(AppContext repository, SkillService skillService, AgentInfo agent) {
         this.repository = repository;
@@ -124,12 +127,15 @@ public class SkillsView implements ViewPane {
         tagFilter.setPromptText("Filter by tag");
         stateFilter.getItems().addAll("All States", "ACTIVE", "STALE", "ARCHIVED", "DRAFT");
         stateFilter.setValue("All States");
+        lockFilter.getItems().addAll("All Locks", "Locked", "Unlocked");
+        lockFilter.setValue("All Locks");
         HBox.setHgrow(filter, Priority.ALWAYS);
         HBox.setHgrow(tagFilter, Priority.ALWAYS);
         filter.textProperty().addListener((obs, o, n) -> refresh());
         tagFilter.textProperty().addListener((obs, o, n) -> refresh());
         stateFilter.valueProperty().addListener((obs, o, n) -> refresh());
-        filters.getChildren().addAll(filter, tagFilter, stateFilter);
+        lockFilter.valueProperty().addListener((obs, o, n) -> refresh());
+        filters.getChildren().addAll(filter, tagFilter, stateFilter, lockFilter);
         grid.setPrefColumns(4);
         grid.setHgap(10);
         grid.setVgap(10);
@@ -280,26 +286,21 @@ public class SkillsView implements ViewPane {
         String tagKeyword =
                 tagFilter.getText() == null ? "" : tagFilter.getText().trim().toLowerCase();
         String selectedState = stateFilter.getValue();
+        String selectedLock = lockFilter.getValue();
         for (SkillInfo skill : skillService.listWorkspaceSkills(agent.getId())) {
-            if (!keyword.isBlank() && !skill.name().toLowerCase().contains(keyword)) {
-                continue;
-            }
-            if (!tagKeyword.isBlank()
-                    && skill.tags().stream().noneMatch(t -> t.toLowerCase().contains(tagKeyword))) {
-                continue;
-            }
-            if (selectedState != null
-                    && !"All States".equalsIgnoreCase(selectedState)
-                    && !selectedState.equalsIgnoreCase(skill.lifecycleState())) {
+            if (!matchesFilters(skill, keyword, tagKeyword, selectedState, selectedLock)) {
                 continue;
             }
             VBox card = new VBox(6);
             card.getStyleClass().add("card");
+            if (skill.locked()) {
+                card.getStyleClass().add("card-locked");
+            }
             boolean isArchived = "ARCHIVED".equalsIgnoreCase(skill.lifecycleState());
             if (isArchived) {
                 card.setOpacity(0.65);
             }
-            HBox badgeRow = new HBox(6);
+            HBox badgeRow = new HBox(4);
             badgeRow.setAlignment(Pos.CENTER_LEFT);
             Label status = new Label(skill.enabled() ? "Enabled" : "Disabled");
             status.getStyleClass().add(skill.enabled() ? "status-ready" : "status-off");
@@ -320,6 +321,11 @@ public class SkillsView implements ViewPane {
             Label tag = new Label(skill.builtIn() ? "Built-in" : "Custom");
             tag.getStyleClass().add("muted-badge");
             badgeRow.getChildren().addAll(status, lifecycleBadge, tag);
+            if (skill.locked()) {
+                Label lockedBadge = new Label("Locked");
+                lockedBadge.getStyleClass().add("lifecycle-locked");
+                badgeRow.getChildren().add(lockedBadge);
+            }
 
             Label title = new Label(skill.name());
             title.getStyleClass().add("card-title");
@@ -352,19 +358,57 @@ public class SkillsView implements ViewPane {
                             new Alert(Alert.AlertType.ERROR, ex.getMessage()).showAndWait();
                         }
                     });
+            Button lockBtn = new Button(skill.locked() ? "Unlock" : "Lock");
+            lockBtn.getStyleClass().add("chip-btn");
+            lockBtn.setDisable(isArchived);
+            lockBtn.addEventFilter(MouseEvent.MOUSE_CLICKED, MouseEvent::consume);
+            lockBtn.setOnAction(
+                    e -> {
+                        try {
+                            skillService.setSkillLocked(
+                                    agent.getId(), skill.name(), !skill.locked());
+                            refresh();
+                        } catch (Exception ex) {
+                            new Alert(Alert.AlertType.ERROR, ex.getMessage()).showAndWait();
+                        }
+                    });
             Button delete = new Button("Delete");
             delete.getStyleClass().add("chip-btn");
             delete.addEventFilter(MouseEvent.MOUSE_CLICKED, MouseEvent::consume);
             delete.setOnAction(e -> deleteSkill(skill));
-            HBox actions = new HBox(8, toggle, delete);
+            HBox actions = new HBox(8, toggle, lockBtn, delete);
             // The whole card except buttons is used as an edit entry; buttons consume mouse events
             // to avoid mistakenly opening the edit dialog.
             card.setOnMouseClicked(e -> showEditSkillDialog(skill));
             card.getChildren().addAll(badgeRow, title, desc, telemetry, actions);
-            card.setPrefWidth(280);
-            card.setPrefHeight(220);
+            card.setPrefWidth(295);
+            card.setPrefHeight(225);
             grid.getChildren().add(card);
         }
+    }
+
+    private boolean matchesFilters(
+            SkillInfo skill,
+            String keyword,
+            String tagKeyword,
+            String selectedState,
+            String selectedLock) {
+        if (!keyword.isBlank() && !skill.name().toLowerCase().contains(keyword)) {
+            return false;
+        }
+        if (!tagKeyword.isBlank()
+                && skill.tags().stream().noneMatch(t -> t.toLowerCase().contains(tagKeyword))) {
+            return false;
+        }
+        if (selectedState != null
+                && !"All States".equalsIgnoreCase(selectedState)
+                && !selectedState.equalsIgnoreCase(skill.lifecycleState())) {
+            return false;
+        }
+        if ("Locked".equalsIgnoreCase(selectedLock) && !skill.locked()) {
+            return false;
+        }
+        return !"Unlocked".equalsIgnoreCase(selectedLock) || !skill.locked();
     }
 
     private void showEditSkillDialog(SkillInfo skill) {
@@ -396,6 +440,16 @@ public class SkillsView implements ViewPane {
                                 "Uses: %d, Views: %d, Patches: %d",
                                 skill.useCount(), skill.viewCount(), skill.patchCount()));
         telemetry.setDisable(true);
+        boolean isArchived = "ARCHIVED".equalsIgnoreCase(skill.lifecycleState());
+        CheckBox lockedBox =
+                new CheckBox("Lock skill (prevent autonomous Agent edits, patches, or archiving)");
+        lockedBox.setSelected(skill.locked());
+        lockedBox.setDisable(isArchived);
+        TextField lockReason = new TextField(skill.lockReason());
+        lockReason.setPromptText("Optional reason for locking");
+        lockReason.disableProperty().bind(lockedBox.selectedProperty().not());
+        TextField lockedAt = new TextField(skill.lockedAt());
+        lockedAt.setDisable(true);
         GridPane form = new GridPane();
         form.setHgap(10);
         form.setVgap(8);
@@ -419,9 +473,16 @@ public class SkillsView implements ViewPane {
         form.add(lifecycle, 1, 8);
         form.add(new Label("Telemetry"), 0, 9);
         form.add(telemetry, 1, 9);
+        form.add(new Label("Human Lock"), 0, 10);
+        form.add(lockedBox, 1, 10);
+        form.add(new Label("Lock Reason"), 0, 11);
+        form.add(lockReason, 1, 11);
+        form.add(new Label("Locked At"), 0, 12);
+        form.add(lockedAt, 1, 12);
         GridPane.setHgrow(name, Priority.ALWAYS);
         GridPane.setHgrow(content, Priority.ALWAYS);
         GridPane.setHgrow(channels, Priority.ALWAYS);
+        GridPane.setHgrow(lockReason, Priority.ALWAYS);
         VBox box = new VBox(10, form);
         box.setPadding(new Insets(12));
         dialog.getDialogPane().setContent(box);
@@ -437,7 +498,15 @@ public class SkillsView implements ViewPane {
                         // back to SKILL.md or metadata file.
                         SkillInfo updated =
                                 copyForSave(
-                                        skill, name, description, content, channels, tags, config);
+                                        skill,
+                                        name,
+                                        description,
+                                        content,
+                                        channels,
+                                        tags,
+                                        config,
+                                        lockedBox.isSelected(),
+                                        lockReason.getText().trim());
                         skillService.saveSkill(agent.getId(), skill.name(), updated);
                         dialog.close();
                         refresh();
@@ -456,7 +525,9 @@ public class SkillsView implements ViewPane {
             TextArea content,
             TextField channels,
             TextField tags,
-            TextArea config) {
+            TextArea config,
+            boolean locked,
+            String lockReason) {
         String mergedContent =
                 mergeFrontmatterDescription(
                         content.getText(), name.getText().trim(), description.getText().trim());
@@ -481,7 +552,10 @@ public class SkillsView implements ViewPane {
                 skill.useCount(),
                 skill.viewCount(),
                 skill.patchCount(),
-                skill.lastUsedAt());
+                skill.lastUsedAt(),
+                locked,
+                locked ? skill.lockedAt() : "",
+                locked ? lockReason : "");
     }
 
     private List<String> parseCsv(String text, List<String> defaultValue) {
@@ -551,12 +625,15 @@ public class SkillsView implements ViewPane {
     }
 
     private void deleteSkill(SkillInfo skill) {
+        String message =
+                skill.locked()
+                        ? "Skill '"
+                                + skill.name()
+                                + "' is LOCKED to protect manual tuning. Are you sure you want to"
+                                + " permanently delete it?"
+                        : "Delete skill '" + skill.name() + "'?";
         Alert confirm =
-                new Alert(
-                        Alert.AlertType.CONFIRMATION,
-                        "Delete skill '" + skill.name() + "'?",
-                        ButtonType.CANCEL,
-                        ButtonType.OK);
+                new Alert(Alert.AlertType.CONFIRMATION, message, ButtonType.CANCEL, ButtonType.OK);
         confirm.showAndWait()
                 .filter(ButtonType.OK::equals)
                 .ifPresent(
@@ -576,17 +653,9 @@ public class SkillsView implements ViewPane {
         String tagKeyword =
                 tagFilter.getText() == null ? "" : tagFilter.getText().trim().toLowerCase();
         String selectedState = stateFilter.getValue();
+        String selectedLock = lockFilter.getValue();
         for (SkillInfo skill : skillService.listWorkspaceSkills(agent.getId())) {
-            if (!keyword.isBlank() && !skill.name().toLowerCase().contains(keyword)) {
-                continue;
-            }
-            if (!tagKeyword.isBlank()
-                    && skill.tags().stream().noneMatch(t -> t.toLowerCase().contains(tagKeyword))) {
-                continue;
-            }
-            if (selectedState != null
-                    && !"All States".equalsIgnoreCase(selectedState)
-                    && !selectedState.equalsIgnoreCase(skill.lifecycleState())) {
+            if (!matchesFilters(skill, keyword, tagKeyword, selectedState, selectedLock)) {
                 continue;
             }
             filtered.add(skill);

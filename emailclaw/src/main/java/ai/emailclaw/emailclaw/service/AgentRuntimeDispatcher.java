@@ -37,6 +37,9 @@ import ai.emailclaw.emailclaw.service.orchestrator.SubagentApprovalEscalationMid
 import ai.emailclaw.emailclaw.service.plan.PlanToHintMiddleware;
 import ai.emailclaw.emailclaw.service.security.GovernanceService;
 import ai.emailclaw.emailclaw.service.skill.EmailclawSkillVisibilityFilter;
+import ai.emailclaw.emailclaw.service.skill.SkillGuardConfig;
+import ai.emailclaw.emailclaw.service.skill.SkillLockGuard;
+import ai.emailclaw.emailclaw.service.skill.SkillLockGuardMiddleware;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import ai.emailclaw.emailclaw.tools.BuiltInToolNames;
 import ai.emailclaw.emailclaw.tools.ShellToolConfig;
@@ -169,6 +172,8 @@ public class AgentRuntimeDispatcher {
 
     private final ModelRoutingService modelRoutingService;
 
+    private final SkillLockGuard skillLockGuard;
+
     public AgentRuntimeDispatcher(
             AppContext repository,
             ToolService toolService,
@@ -197,6 +202,7 @@ public class AgentRuntimeDispatcher {
                 memoryRecallMiddleware,
                 chatSessionRepository,
                 artifactDeliveryTarget,
+                null,
                 null);
     }
 
@@ -215,6 +221,40 @@ public class AgentRuntimeDispatcher {
             ChatSessionRepository chatSessionRepository,
             ArtifactDeliveryTarget artifactDeliveryTarget,
             ModelRoutingService modelRoutingService) {
+        this(
+                repository,
+                toolService,
+                skillService,
+                toolRuntimeContext,
+                governanceService,
+                rateLimitMiddleware,
+                adaptiveFinalAnswerFilterMiddleware,
+                toolResultDiffMiddleware,
+                messageBusService,
+                planToHintMiddleware,
+                memoryRecallMiddleware,
+                chatSessionRepository,
+                artifactDeliveryTarget,
+                modelRoutingService,
+                null);
+    }
+
+    public AgentRuntimeDispatcher(
+            AppContext repository,
+            ToolService toolService,
+            SkillService skillService,
+            ToolRuntimeContext toolRuntimeContext,
+            GovernanceService governanceService,
+            RateLimitMiddleware rateLimitMiddleware,
+            AdaptiveFinalAnswerFilterMiddleware adaptiveFinalAnswerFilterMiddleware,
+            ToolResultDiffMiddleware toolResultDiffMiddleware,
+            MessageBusService messageBusService,
+            PlanToHintMiddleware planToHintMiddleware,
+            MemoryRecallMiddleware memoryRecallMiddleware,
+            ChatSessionRepository chatSessionRepository,
+            ArtifactDeliveryTarget artifactDeliveryTarget,
+            ModelRoutingService modelRoutingService,
+            SkillLockGuard skillLockGuard) {
         this.repository = repository;
         this.toolService = toolService;
         this.skillService = skillService;
@@ -229,6 +269,12 @@ public class AgentRuntimeDispatcher {
         this.chatSessionRepository = chatSessionRepository;
         this.artifactDeliveryTarget = artifactDeliveryTarget;
         this.modelRoutingService = modelRoutingService;
+        this.skillLockGuard =
+                skillLockGuard != null
+                        ? skillLockGuard
+                        : (repository != null && skillService != null
+                                ? new SkillLockGuard(repository, skillService)
+                                : null);
     }
 
     /**
@@ -517,6 +563,11 @@ public class AgentRuntimeDispatcher {
                     + " edge cases, or suboptimal steps, patch it in-place via"
                     + " `skill_manage(action=\"patch\", name=..., old_string=...,"
                     + " new_string=...)`.\n"
+                    + "- Skill Lock Guardrail: Skills listed in `<locked_skills>` are manually"
+                    + " locked by the user and strictly READ-ONLY. Never attempt to overwrite,"
+                    + " patch, archive, or edit locked skill files or `.emailclaw-skill.json` /"
+                    + " `skills/.usage.json`. To suggest changes to a locked skill, create a"
+                    + " separate proposal named `<name>-proposed` or describe them in your reply.\n"
                     + "- Experience-to-Skill Creation: After solving a complex multi-step problem"
                     + " or learning a repeatable user SOP, distill it into a reusable skill via"
                     + " `skill_manage(action=\"create\", ...)`.\n"
@@ -536,6 +587,10 @@ public class AgentRuntimeDispatcher {
                     + " `<user_peer_profile>` blocks stay frozen during the current session so"
                     + " prefix KV cache remains intact; updates persist immediately on disk and"
                     + " SQLite for subsequent sessions.";
+        String lockedSkillsBlock = buildLockedSkillsPromptBlock(agent.getId());
+        if (!lockedSkillsBlock.isEmpty()) {
+            sysPrompt += "\n\n" + lockedSkillsBlock;
+        }
         sysPrompt +=
                 "\n\n# Task Workspace vs. Mounted Target Project Directories\n"
                         + "- **Task Workspace Directory (`baseDirectory`)**: Emailclaw's managed"
@@ -740,6 +795,11 @@ public class AgentRuntimeDispatcher {
                         .middleware(toolResultDiffMiddleware)
                         .middleware(planToHintMiddleware)
                         .middleware(memoryRecallMiddleware);
+        if (skillLockGuard != null) {
+            builder.middleware(
+                    new SkillLockGuardMiddleware(
+                            skillLockGuard, agent.getId(), projectRoot, configuredName, null));
+        }
 
         if (fallbackSpec != null && !fallbackSpec.modelId().isBlank()) {
             OpenAIChatModel fallbackModel = buildChatModel(fallbackSpec);
@@ -869,12 +929,18 @@ public class AgentRuntimeDispatcher {
             ShellToolConfig shellToolConfig =
                     buildShellToolConfig(
                             harnessAgent,
+                            agent.getId(),
                             projectRoot,
                             agentWorkspace,
                             additionalRoots,
                             config.getShellCommandTimeout());
+            SkillGuardConfig skillGuardConfig =
+                    skillLockGuard != null
+                            ? new SkillGuardConfig(
+                                    skillLockGuard, agent.getId(), configuredName, null)
+                            : null;
             toolService.reconcileAgentToolkit(
-                    agentToolkit, toolkit, toolRuntimeContext, shellToolConfig);
+                    agentToolkit, toolkit, toolRuntimeContext, shellToolConfig, skillGuardConfig);
             PermissionMode activeMode =
                     permissionContext != null ? permissionContext.getMode() : PermissionMode.BYPASS;
             if (orchestratorActive
@@ -995,6 +1061,15 @@ public class AgentRuntimeDispatcher {
                         .middleware(
                                 new ExecutorEscalationMiddleware(
                                         policy.getMaxConsecutiveExecutorFailures()));
+        if (skillLockGuard != null) {
+            sub.middleware(
+                    new SkillLockGuardMiddleware(
+                            skillLockGuard,
+                            parentAgent.getId(),
+                            projectRoot,
+                            OrchestratorPromptBuilder.SUBAGENT_EXECUTOR,
+                            null));
+        }
 
         if (execFallback != null && !execFallback.modelId().isBlank()) {
             sub.fallbackModel(buildChatModel(execFallback));
@@ -1006,12 +1081,25 @@ public class AgentRuntimeDispatcher {
             ShellToolConfig shellToolConfig =
                     buildShellToolConfig(
                             subAgent,
+                            parentAgent.getId(),
                             projectRoot,
                             agentWorkspace,
                             additionalRoots,
                             config.getShellCommandTimeout());
+            SkillGuardConfig skillGuardConfig =
+                    skillLockGuard != null
+                            ? new SkillGuardConfig(
+                                    skillLockGuard,
+                                    parentAgent.getId(),
+                                    OrchestratorPromptBuilder.SUBAGENT_EXECUTOR,
+                                    null)
+                            : null;
             toolService.reconcileAgentToolkit(
-                    subToolkit, subRawToolkit, toolRuntimeContext, shellToolConfig);
+                    subToolkit,
+                    subRawToolkit,
+                    toolRuntimeContext,
+                    shellToolConfig,
+                    skillGuardConfig);
             // Enforce Orchestrator-reviews-then-delivers & no nested inter-agent detour
             subToolkit.removeTool("deliver_artifact");
             subToolkit.removeTool(BuiltInToolNames.CHAT_WITH_AGENT);
@@ -1188,12 +1276,41 @@ public class AgentRuntimeDispatcher {
         }
     }
 
+    private String buildLockedSkillsPromptBlock(String agentId) {
+        if (skillService == null || agentId == null || agentId.isBlank()) {
+            return "";
+        }
+        List<SkillInfo> lockedSkills = skillService.listLockedSkills(agentId);
+        if (lockedSkills.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("<locked_skills>\n");
+        sb.append(
+                "The following skills are LOCKED by the user and strictly READ-ONLY (do not call"
+                        + " skill_manage create/edit/patch/write_file/remove_file/delete, nor edit"
+                        + " their files directly):\n");
+        for (SkillInfo skill : lockedSkills) {
+            sb.append("- ").append(skill.name());
+            if (!skill.lockReason().isBlank()) {
+                sb.append(" (reason: ").append(skill.lockReason()).append(')');
+            }
+            sb.append('\n');
+        }
+        sb.append(
+                "If you discover an improvement for a locked skill, propose a new draft named"
+                        + " `<name>-proposed` or report the suggestion in your reply.\n");
+        sb.append("</locked_skills>");
+        return sb.toString();
+    }
+
     /**
      * Builds the immutable {@link ShellToolConfig} for replacing AgentScope's default {@code
      * ShellExecuteTool} with Emailclaw's policy-aware implementation.
      */
     private ShellToolConfig buildShellToolConfig(
             HarnessAgent harnessAgent,
+            String agentId,
             Path projectRoot,
             Path agentWorkspace,
             List<Path> additionalRoots,
@@ -1213,7 +1330,12 @@ public class AgentRuntimeDispatcher {
             policyRoots.addAll(additionalRoots);
         }
         return new ShellToolConfig(
-                sandbox, projectRoot, PathPolicy.of(policyRoots), defaultShellTimeoutSeconds);
+                sandbox,
+                projectRoot,
+                PathPolicy.of(policyRoots),
+                defaultShellTimeoutSeconds,
+                skillLockGuard,
+                agentId);
     }
 
     private GenerateOptions buildGenerateOptions(
