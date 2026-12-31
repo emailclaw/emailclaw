@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Hard-budgeted store for Hermes Layer 2 Hot Persistent Memory ({@code MEMORY.md}).
@@ -50,6 +51,7 @@ import java.util.stream.Collectors;
 public class CuratedMemoryStore {
 
     private static final Logger LOGGER = Logger.getLogger(CuratedMemoryStore.class.getName());
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** Default hard character budget for the rendered curated {@code MEMORY.md} bullet list. */
     public static final int DEFAULT_MEMORY_CHAR_BUDGET = 2500;
@@ -107,6 +109,7 @@ public class CuratedMemoryStore {
 
     private final AppContext appContext;
     private final int memoryCharBudget;
+    private final MemoryChangeProposalQueue proposalQueue;
     private final ConcurrentHashMap<String, Object> agentLocks = new ConcurrentHashMap<>();
     private final Map<String, FrozenMemorySnapshot> frozenSessionSnapshots =
             Collections.synchronizedMap(
@@ -125,7 +128,15 @@ public class CuratedMemoryStore {
      * @param appContext application persistence context
      */
     public CuratedMemoryStore(AppContext appContext) {
-        this(appContext, DEFAULT_MEMORY_CHAR_BUDGET);
+        this(appContext, DEFAULT_MEMORY_CHAR_BUDGET, null);
+    }
+
+    /**
+     * Constructs a {@code CuratedMemoryStore} with the default ceiling and an optional proposal
+     * review queue via Pure DI.
+     */
+    public CuratedMemoryStore(AppContext appContext, MemoryChangeProposalQueue proposalQueue) {
+        this(appContext, DEFAULT_MEMORY_CHAR_BUDGET, proposalQueue);
     }
 
     /**
@@ -135,8 +146,22 @@ public class CuratedMemoryStore {
      * @param memoryCharBudget hard character budget (clamped to minimum 200 chars)
      */
     public CuratedMemoryStore(AppContext appContext, int memoryCharBudget) {
+        this(appContext, memoryCharBudget, null);
+    }
+
+    /**
+     * Constructs a {@code CuratedMemoryStore} with a custom character ceiling and optional review
+     * queue via Pure DI.
+     *
+     * @param appContext application persistence context
+     * @param memoryCharBudget hard character budget (clamped to minimum 200 chars)
+     * @param proposalQueue optional staging queue for human review before committing mutations
+     */
+    public CuratedMemoryStore(
+            AppContext appContext, int memoryCharBudget, MemoryChangeProposalQueue proposalQueue) {
         this.appContext = Objects.requireNonNull(appContext, "appContext must not be null");
         this.memoryCharBudget = Math.max(200, memoryCharBudget);
+        this.proposalQueue = proposalQueue;
         LOGGER.log(
                 Level.INFO,
                 "CuratedMemoryStore initialized with hard budget={0} chars",
@@ -259,6 +284,31 @@ public class CuratedMemoryStore {
                                 + " action='remove' or action='replace' before adding new facts.",
                         currentStatus);
             }
+            String beforeMd = renderEntries(entries);
+            String afterMd = renderEntries(candidate);
+            if (shouldStageReview(agentId) && !beforeMd.equals(afterMd)) {
+                MemoryChangeProposal proposal =
+                        proposalQueue.stageProposal(
+                                agentId,
+                                "",
+                                "",
+                                MemoryChangeTier.CURATED_MEMORY,
+                                MemoryChangeSource.AGENT_TOOL,
+                                MemoryChangeAction.ADD,
+                                WorkspacePaths.MEMORY_MD,
+                                "Add fact to MEMORY.md: " + truncateSummary(normalized),
+                                "Agent proposed adding a durable fact to hot curated memory.",
+                                beforeMd,
+                                afterMd,
+                                toJsonPayload(Map.of("op", "ADD", "fact", normalized)));
+                return new MutationResult(
+                        true,
+                        "Queued MEMORY.md change for user review (proposalId="
+                                + proposal.shortId()
+                                + "): added fact pending approval."
+                                + formatBudgetSuffix(currentStatus),
+                        currentStatus);
+            }
             writeEntriesAtomic(agentId, candidate);
             MemoryBudgetStatus after = computeBudgetStatus(candidate);
             LOGGER.log(
@@ -267,6 +317,51 @@ public class CuratedMemoryStore {
                     new Object[] {
                         agentId, after.usedChars(), after.maxChars(), after.entryCount()
                     });
+            return new MutationResult(
+                    true, "Added entry to MEMORY.md." + formatBudgetSuffix(after), after);
+        }
+    }
+
+    /** Commits an {@code addEntry} mutation directly without re-entering review staging. */
+    MutationResult addEntryDirect(String agentId, String fact) {
+        if (agentId == null || agentId.isBlank()) {
+            return new MutationResult(
+                    false,
+                    "Error: agentId is required.",
+                    new MemoryBudgetStatus(0, memoryCharBudget, 0, 0, false));
+        }
+        String normalized = normalizeEntry(fact);
+        synchronized (lockFor(agentId)) {
+            List<String> entries = readEntriesUnsafe(agentId);
+            MemoryBudgetStatus currentStatus = computeBudgetStatus(entries);
+            if (normalized.isEmpty()) {
+                return new MutationResult(
+                        false, "Error: fact content must not be empty.", currentStatus);
+            }
+            for (String existing : entries) {
+                if (existing.equalsIgnoreCase(normalized)) {
+                    return new MutationResult(
+                            true,
+                            "Entry already exists in MEMORY.md (skipped duplicate)."
+                                    + formatBudgetSuffix(currentStatus),
+                            currentStatus);
+                }
+            }
+            List<String> candidate = new ArrayList<>(entries);
+            candidate.add(normalized);
+            int projectedChars = renderEntries(candidate).length();
+            if (projectedChars > memoryCharBudget) {
+                return new MutationResult(
+                        false,
+                        "REJECTED: Curated MEMORY.md hard character budget exceeded ("
+                                + projectedChars
+                                + "/"
+                                + memoryCharBudget
+                                + " chars). Remove or replace outdated facts first.",
+                        currentStatus);
+            }
+            writeEntriesAtomic(agentId, candidate);
+            MemoryBudgetStatus after = computeBudgetStatus(candidate);
             return new MutationResult(
                     true, "Added entry to MEMORY.md." + formatBudgetSuffix(after), after);
         }
@@ -316,12 +411,87 @@ public class CuratedMemoryStore {
                                 + " chars). Shorten the replacement text or remove other entries.",
                         currentStatus);
             }
+            String beforeMd = renderEntries(entries);
+            String afterMd = renderEntries(candidate);
+            if (shouldStageReview(agentId) && !beforeMd.equals(afterMd)) {
+                MemoryChangeProposal proposal =
+                        proposalQueue.stageProposal(
+                                agentId,
+                                "",
+                                "",
+                                MemoryChangeTier.CURATED_MEMORY,
+                                MemoryChangeSource.AGENT_TOOL,
+                                MemoryChangeAction.REPLACE,
+                                WorkspacePaths.MEMORY_MD,
+                                "Replace fact in MEMORY.md: " + truncateSummary(normalizedNew),
+                                "Agent proposed updating an existing curated memory entry.",
+                                beforeMd,
+                                afterMd,
+                                toJsonPayload(
+                                        Map.of(
+                                                "op",
+                                                "REPLACE",
+                                                "oldText",
+                                                oldText.trim(),
+                                                "newText",
+                                                normalizedNew)));
+                return new MutationResult(
+                        true,
+                        "Queued MEMORY.md change for user review (proposalId="
+                                + proposal.shortId()
+                                + "): replaced entry pending approval."
+                                + formatBudgetSuffix(currentStatus),
+                        currentStatus);
+            }
             writeEntriesAtomic(agentId, candidate);
             MemoryBudgetStatus after = computeBudgetStatus(candidate);
             LOGGER.log(
                     Level.INFO,
                     "Curated MEMORY.md replaced entry for agent={0}: {1}/{2} chars",
                     new Object[] {agentId, after.usedChars(), after.maxChars()});
+            return new MutationResult(
+                    true, "Replaced entry in MEMORY.md." + formatBudgetSuffix(after), after);
+        }
+    }
+
+    /** Commits a {@code replaceEntry} mutation directly without re-entering review staging. */
+    MutationResult replaceEntryDirect(String agentId, String oldText, String newText) {
+        if (agentId == null || agentId.isBlank()) {
+            return new MutationResult(
+                    false,
+                    "Error: agentId is required.",
+                    new MemoryBudgetStatus(0, memoryCharBudget, 0, 0, false));
+        }
+        String normalizedNew = normalizeEntry(newText);
+        synchronized (lockFor(agentId)) {
+            List<String> entries = readEntriesUnsafe(agentId);
+            MemoryBudgetStatus currentStatus = computeBudgetStatus(entries);
+            if (oldText == null || oldText.isBlank() || normalizedNew.isEmpty()) {
+                return new MutationResult(
+                        false,
+                        "Error: oldText and new content are required for replace.",
+                        currentStatus);
+            }
+            EntryLookupResult lookup =
+                    resolveUniqueEntryIndex(entries, oldText.trim(), currentStatus);
+            if (lookup.index() < 0) {
+                return new MutationResult(false, lookup.errorMessage(), currentStatus);
+            }
+            List<String> candidate = new ArrayList<>(entries);
+            candidate.set(lookup.index(), normalizedNew);
+            int projectedChars = renderEntries(candidate).length();
+            if (projectedChars > memoryCharBudget) {
+                return new MutationResult(
+                        false,
+                        "REJECTED: Replaced entry exceeds curated MEMORY.md hard character budget ("
+                                + projectedChars
+                                + "/"
+                                + memoryCharBudget
+                                + " chars).",
+                        currentStatus);
+            }
+            writeEntriesAtomic(agentId, candidate);
+            MemoryBudgetStatus after = computeBudgetStatus(candidate);
             return new MutationResult(
                     true, "Replaced entry in MEMORY.md." + formatBudgetSuffix(after), after);
         }
@@ -355,6 +525,31 @@ public class CuratedMemoryStore {
             }
             List<String> candidate = new ArrayList<>(entries);
             String removed = candidate.remove(lookup.index());
+            String beforeMd = renderEntries(entries);
+            String afterMd = renderEntries(candidate);
+            if (shouldStageReview(agentId) && !beforeMd.equals(afterMd)) {
+                MemoryChangeProposal proposal =
+                        proposalQueue.stageProposal(
+                                agentId,
+                                "",
+                                "",
+                                MemoryChangeTier.CURATED_MEMORY,
+                                MemoryChangeSource.AGENT_TOOL,
+                                MemoryChangeAction.REMOVE,
+                                WorkspacePaths.MEMORY_MD,
+                                "Remove fact from MEMORY.md: " + truncateSummary(removed),
+                                "Agent proposed removing an outdated curated memory entry.",
+                                beforeMd,
+                                afterMd,
+                                toJsonPayload(Map.of("op", "REMOVE", "oldText", removed)));
+                return new MutationResult(
+                        true,
+                        "Queued MEMORY.md change for user review (proposalId="
+                                + proposal.shortId()
+                                + "): removed entry pending approval."
+                                + formatBudgetSuffix(currentStatus),
+                        currentStatus);
+            }
             writeEntriesAtomic(agentId, candidate);
             MemoryBudgetStatus after = computeBudgetStatus(candidate);
             LOGGER.log(
@@ -366,6 +561,35 @@ public class CuratedMemoryStore {
                         after.usedChars(),
                         after.maxChars()
                     });
+            return new MutationResult(
+                    true, "Removed entry from MEMORY.md." + formatBudgetSuffix(after), after);
+        }
+    }
+
+    /** Commits a {@code removeEntry} mutation directly without re-entering review staging. */
+    MutationResult removeEntryDirect(String agentId, String oldText) {
+        if (agentId == null || agentId.isBlank()) {
+            return new MutationResult(
+                    false,
+                    "Error: agentId is required.",
+                    new MemoryBudgetStatus(0, memoryCharBudget, 0, 0, false));
+        }
+        synchronized (lockFor(agentId)) {
+            List<String> entries = readEntriesUnsafe(agentId);
+            MemoryBudgetStatus currentStatus = computeBudgetStatus(entries);
+            if (oldText == null || oldText.isBlank()) {
+                return new MutationResult(
+                        false, "Error: oldText is required for remove.", currentStatus);
+            }
+            EntryLookupResult lookup =
+                    resolveUniqueEntryIndex(entries, oldText.trim(), currentStatus);
+            if (lookup.index() < 0) {
+                return new MutationResult(false, lookup.errorMessage(), currentStatus);
+            }
+            List<String> candidate = new ArrayList<>(entries);
+            candidate.remove(lookup.index());
+            writeEntriesAtomic(agentId, candidate);
+            MemoryBudgetStatus after = computeBudgetStatus(candidate);
             return new MutationResult(
                     true, "Removed entry from MEMORY.md." + formatBudgetSuffix(after), after);
         }
@@ -434,6 +658,16 @@ public class CuratedMemoryStore {
      */
     public MutationResult mergeCompactionSummary(
             String agentId, String summary, Model optionalModel) {
+        return mergeCompactionSummary(
+                agentId, summary, optionalModel, MemoryChangeSource.COMPACTION_SYNC);
+    }
+
+    /**
+     * Merges a compaction summary or performs in-place compaction with an explicit proposal source
+     * tag so the review dialog clearly attributes background consolidations.
+     */
+    public MutationResult mergeCompactionSummary(
+            String agentId, String summary, Model optionalModel, MemoryChangeSource source) {
         if (agentId == null || agentId.isBlank()) {
             return new MutationResult(
                     false,
@@ -466,6 +700,41 @@ public class CuratedMemoryStore {
                 resultEntries = deterministicMerge(latest, summary);
             }
             enforceHardBudgetOnEntries(resultEntries);
+            String beforeMd = renderEntries(latest);
+            String afterMd = renderEntries(resultEntries);
+            MemoryBudgetStatus currentStatus = computeBudgetStatus(latest);
+            MemoryChangeSource effectiveSource =
+                    source != null ? source : MemoryChangeSource.COMPACTION_SYNC;
+            if (shouldStageReview(agentId) && !beforeMd.equals(afterMd)) {
+                String label =
+                        effectiveSource == MemoryChangeSource.MEMORY_CURATOR
+                                ? "Compact curated MEMORY.md"
+                                : "Merge compaction digest into MEMORY.md";
+                MemoryChangeProposal proposal =
+                        proposalQueue.stageProposal(
+                                agentId,
+                                "",
+                                "",
+                                MemoryChangeTier.CURATED_MEMORY,
+                                effectiveSource,
+                                MemoryChangeAction.COMPACT,
+                                WorkspacePaths.MEMORY_MD,
+                                label,
+                                "Background consolidation merged or compacted curated entries"
+                                        + " within the "
+                                        + memoryCharBudget
+                                        + "-char ceiling.",
+                                beforeMd,
+                                afterMd,
+                                toJsonPayload(Map.of("op", "COMPACT")));
+                return new MutationResult(
+                        true,
+                        "Queued MEMORY.md compaction for user review (proposalId="
+                                + proposal.shortId()
+                                + ")."
+                                + formatBudgetSuffix(currentStatus),
+                        currentStatus);
+            }
             writeEntriesAtomic(agentId, resultEntries);
             MemoryBudgetStatus after = computeBudgetStatus(resultEntries);
             LOGGER.log(
@@ -488,7 +757,69 @@ public class CuratedMemoryStore {
      * @return {@link MutationResult}
      */
     public MutationResult compactCuratedMemory(String agentId, Model optionalModel) {
-        return mergeCompactionSummary(agentId, "", optionalModel);
+        return compactCuratedMemory(agentId, optionalModel, MemoryChangeSource.MEMORY_CURATOR);
+    }
+
+    /** Re-compacts {@code MEMORY.md} in-place attributing the proposal to {@code source}. */
+    public MutationResult compactCuratedMemory(
+            String agentId, Model optionalModel, MemoryChangeSource source) {
+        return mergeCompactionSummary(agentId, "", optionalModel, source);
+    }
+
+    /**
+     * Applies user-edited curated Markdown directly after validating the hard character budget.
+     */
+    MutationResult applyApprovedMarkdown(String agentId, String markdown) {
+        if (agentId == null || agentId.isBlank()) {
+            return new MutationResult(
+                    false,
+                    "Error: agentId is required.",
+                    new MemoryBudgetStatus(0, memoryCharBudget, 0, 0, false));
+        }
+        synchronized (lockFor(agentId)) {
+            List<String> current = readEntriesUnsafe(agentId);
+            MemoryBudgetStatus currentStatus = computeBudgetStatus(current);
+            List<String> parsed = parseEntriesFromMarkdown(markdown);
+            int projectedChars = renderEntries(parsed).length();
+            if (projectedChars > memoryCharBudget) {
+                return new MutationResult(
+                        false,
+                        "REJECTED: Edited MEMORY.md exceeds hard character budget ("
+                                + projectedChars
+                                + "/"
+                                + memoryCharBudget
+                                + " chars).",
+                        currentStatus);
+            }
+            writeEntriesAtomic(agentId, parsed);
+            MemoryBudgetStatus after = computeBudgetStatus(parsed);
+            return new MutationResult(
+                    true, "Applied approved MEMORY.md changes." + formatBudgetSuffix(after), after);
+        }
+    }
+
+    /**
+     * Applies an unedited compaction proposal while preserving any live entries added concurrently
+     * since {@code beforeMarkdown} was captured.
+     */
+    MutationResult applyApprovedCompaction(
+            String agentId, String beforeMarkdown, String proposedMarkdown) {
+        synchronized (lockFor(agentId)) {
+            List<String> beforeEntries = parseEntriesFromMarkdown(beforeMarkdown);
+            List<String> latestEntries = readEntriesUnsafe(agentId);
+            List<String> proposedEntries =
+                    new ArrayList<>(parseEntriesFromMarkdown(proposedMarkdown));
+            for (String item : latestEntries) {
+                if (beforeEntries.stream().noneMatch(b -> b.equalsIgnoreCase(item))) {
+                    addUniqueIgnoreCase(proposedEntries, item);
+                }
+            }
+            enforceHardBudgetOnEntries(proposedEntries);
+            writeEntriesAtomic(agentId, proposedEntries);
+            MemoryBudgetStatus after = computeBudgetStatus(proposedEntries);
+            return new MutationResult(
+                    true, "Applied compacted MEMORY.md." + formatBudgetSuffix(after), after);
+        }
     }
 
     /**
@@ -571,6 +902,40 @@ public class CuratedMemoryStore {
     public void invalidateSessionSnapshot(String sessionId, String agentId) {
         if (sessionId != null && agentId != null) {
             frozenSessionSnapshots.remove(sessionId + "|" + agentId);
+        }
+    }
+
+    /**
+     * Evicts all cached frozen session snapshots belonging to {@code agentId} so approved memory
+     * changes take effect immediately on the next reasoning turn.
+     */
+    public void invalidateAgentSnapshots(String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            return;
+        }
+        String suffix = "|" + agentId;
+        synchronized (frozenSessionSnapshots) {
+            frozenSessionSnapshots.keySet().removeIf(key -> key.endsWith(suffix));
+        }
+    }
+
+    private boolean shouldStageReview(String agentId) {
+        return proposalQueue != null && proposalQueue.shouldRequireReview(agentId);
+    }
+
+    private static String truncateSummary(String text) {
+        if (text == null) {
+            return "";
+        }
+        String clean = text.strip();
+        return clean.length() <= 60 ? clean : clean.substring(0, 57) + "...";
+    }
+
+    private static String toJsonPayload(Map<String, Object> payload) {
+        try {
+            return MAPPER.writeValueAsString(payload);
+        } catch (Exception e) {
+            return "{}";
         }
     }
 

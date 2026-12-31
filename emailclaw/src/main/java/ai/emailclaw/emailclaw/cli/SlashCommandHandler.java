@@ -27,6 +27,9 @@ import ai.emailclaw.emailclaw.service.AgentService;
 import ai.emailclaw.emailclaw.service.ChatService;
 import ai.emailclaw.emailclaw.service.ProviderService;
 import ai.emailclaw.emailclaw.service.SkillService;
+import ai.emailclaw.emailclaw.service.memory.MemoryChangeProposal;
+import ai.emailclaw.emailclaw.service.memory.MemoryChangeReviewService;
+import ai.emailclaw.emailclaw.service.memory.MemoryDiffFormatter;
 import ai.emailclaw.emailclaw.service.orchestrator.ModelRoutingService;
 import ai.emailclaw.emailclaw.service.orchestrator.ResolvedExecutionPlan;
 import ai.emailclaw.emailclaw.service.plan.PlanService;
@@ -98,6 +101,7 @@ public class SlashCommandHandler {
             case "/agent" -> handleAgent(tokens, currentAgent, agentConsumer);
             case "/model" -> handleModel(tokens, currentAgent, currentSession);
             case "/skills" -> handleSkills(tokens, currentAgent);
+            case "/memory" -> handleMemory(tokens, currentAgent);
             case "/plan" -> handlePlan(currentSession);
             case "/history" -> handleHistory(tokens, currentAgent, currentSession);
             case "/clear" -> handleClear();
@@ -194,6 +198,10 @@ public class SlashCommandHandler {
                         .append("  /skills [lock|unlock <name> [reason]]")
                         .style(CliTheme.STYLE_DIM)
                         .append("  Inspect, lock, or unlock workspace skills\n")
+                        .style(CliTheme.STYLE_BOLD_CYAN)
+                        .append("  /memory [pending|show|approve|reject|review]")
+                        .style(CliTheme.STYLE_DIM)
+                        .append(" Review pending long-term memory changes\n")
                         .style(CliTheme.STYLE_BOLD_CYAN)
                         .append("  /plan")
                         .style(CliTheme.STYLE_DIM)
@@ -845,6 +853,131 @@ public class SlashCommandHandler {
         } else {
             for (SkillInfo s : poolSkills) {
                 writer.println("    - " + s.name() + " (source: " + s.source() + ")");
+            }
+        }
+        writer.println();
+        writer.flush();
+    }
+
+    private void handleMemory(String[] tokens, AgentInfo currentAgent) {
+        MemoryChangeReviewService reviewService = bootstrapResult.memoryChangeReviewService();
+        if (reviewService == null) {
+            writer.println("Memory review service is unavailable.");
+            writer.flush();
+            return;
+        }
+        String sub = tokens.length > 1 ? tokens[1].toLowerCase() : "pending";
+        switch (sub) {
+            case "review" -> {
+                if (currentAgent == null) {
+                    writer.println("No active agent.");
+                } else if (tokens.length < 3
+                        || (!"on".equalsIgnoreCase(tokens[2])
+                                && !"off".equalsIgnoreCase(tokens[2]))) {
+                    boolean enabled = reviewService.isReviewRequiredForAgent(currentAgent.getId());
+                    writer.println(
+                            "Memory change review for agent '"
+                                    + currentAgent.getId()
+                                    + "' is currently "
+                                    + (enabled ? "ON" : "OFF")
+                                    + ". Usage: /memory review on|off");
+                } else {
+                    boolean enable = "on".equalsIgnoreCase(tokens[2]);
+                    reviewService.setReviewRequiredForAgent(currentAgent.getId(), enable);
+                    writer.println(
+                            new AttributedStringBuilder()
+                                    .style(CliTheme.STYLE_BOLD_GREEN)
+                                    .append("Memory change review set to ")
+                                    .append(enable ? "ON" : "OFF")
+                                    .append(" for agent ")
+                                    .append(currentAgent.getId())
+                                    .toAnsi());
+                }
+            }
+            case "show" -> {
+                if (tokens.length < 3) {
+                    writer.println("Usage: /memory show <idPrefix>");
+                    break;
+                }
+                Optional<MemoryChangeProposal> found = reviewService.findByIdOrPrefix(tokens[2]);
+                if (found.isEmpty()) {
+                    writer.println("Proposal not found: " + tokens[2]);
+                    break;
+                }
+                MemoryChangeProposal p = found.get();
+                writer.println(CliTheme.formatHeader("Memory Proposal " + p.shortId()));
+                writer.println(
+                        "  Agent: "
+                                + p.agentId()
+                                + " | Tier: "
+                                + p.memoryTier().displayLabel()
+                                + " | Source: "
+                                + p.source().displayLabel()
+                                + " | Action: "
+                                + p.action().name()
+                                + " | Status: "
+                                + p.status().name());
+                writer.println("  Summary: " + p.summary());
+                if (!p.rationale().isBlank()) {
+                    writer.println("  Rationale: " + p.rationale());
+                }
+                writer.println("--- Diff ---");
+                writer.println(
+                        MemoryDiffFormatter.formatUnifiedText(p.beforeContent(), p.afterContent()));
+            }
+            case "approve", "reject" -> {
+                if (tokens.length < 3) {
+                    writer.println("Usage: /memory " + sub + " <idPrefix|all>");
+                    break;
+                }
+                boolean approve = "approve".equals(sub);
+                if ("all".equalsIgnoreCase(tokens[2])) {
+                    List<String> ids =
+                            reviewService.listPending().stream()
+                                    .map(MemoryChangeProposal::id)
+                                    .toList();
+                    var results =
+                            approve
+                                    ? reviewService.approveProposals(ids)
+                                    : reviewService.rejectProposals(ids);
+                    long ok = results.stream().filter(r -> r.success()).count();
+                    writer.println(
+                            (approve ? "Approved " : "Rejected ")
+                                    + ok
+                                    + "/"
+                                    + results.size()
+                                    + " proposal(s).");
+                } else {
+                    var res =
+                            approve
+                                    ? reviewService.approveProposal(tokens[2], null)
+                                    : reviewService.rejectProposal(tokens[2]);
+                    writer.println(res.message());
+                }
+            }
+            default -> {
+                writer.println(CliTheme.formatHeader("Pending Memory Change Proposals"));
+                List<MemoryChangeProposal> pending = reviewService.listPending();
+                if (pending.isEmpty()) {
+                    writer.println("  (No pending memory change proposals)");
+                } else {
+                    for (MemoryChangeProposal p : pending) {
+                        writer.println(
+                                "  - ["
+                                        + p.shortId()
+                                        + "] "
+                                        + p.memoryTier().displayLabel()
+                                        + " | "
+                                        + p.source().displayLabel()
+                                        + " | "
+                                        + p.action().name()
+                                        + " | "
+                                        + p.summary());
+                    }
+                    writer.println(
+                            "  Use /memory show <id>, /memory approve <id|all>, or /memory reject"
+                                    + " <id|all>");
+                }
             }
         }
         writer.println();

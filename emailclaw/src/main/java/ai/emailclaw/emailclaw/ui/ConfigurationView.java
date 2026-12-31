@@ -196,6 +196,8 @@ public class ConfigurationView implements ViewPane {
 
     // ---------- Long-term Memory Tab ----------
     private final ComboBox<String> memBackend = new ComboBox<>();
+    private final CheckBox memoryReviewRequired =
+            new CheckBox("Review long-term memory changes before applying (popup dialog)");
 
     private Tab buildMemoryTab() {
         Tab tab = new Tab("Memory");
@@ -203,7 +205,16 @@ public class ConfigurationView implements ViewPane {
         box.setPadding(new Insets(14));
         memBackend.getItems().addAll("remelight", "none");
         memBackend.setValue(config.getMemoryManagerBackend());
-        box.getChildren().addAll(row("Memory Backend", memBackend));
+        memoryReviewRequired.setSelected(config.isMemoryReviewRequired());
+        Label reviewDesc =
+                new Label(
+                        "When enabled, changes proposed to MEMORY.md, SQLite project notes, and"
+                                + " Honcho USER.md/PROFILE.md are staged for approval in the Memory"
+                                + " Change Review dialog before taking effect.");
+        reviewDesc.getStyleClass().add("muted");
+        reviewDesc.setWrapText(true);
+        box.getChildren()
+                .addAll(row("Memory Backend", memBackend), memoryReviewRequired, reviewDesc);
         tab.setContent(new ScrollPane(box));
         return tab;
     }
@@ -218,6 +229,8 @@ public class ConfigurationView implements ViewPane {
         permissionModeBox
                 .getItems()
                 .addAll("bypass", "default", "accept_edits", "explore", "dont_ask");
+        memBackend.setValue(config.getMemoryManagerBackend());
+        memoryReviewRequired.setSelected(config.isMemoryReviewRequired());
         permissionModeBox.setValue(config.getPermissionMode());
         permissionModeBox.setPrefWidth(150);
         Label desc =
@@ -265,6 +278,7 @@ public class ConfigurationView implements ViewPane {
         config.setMaxContextLength(maxCtxLen.getValue());
         config.setPlanMode(planMode.isSelected());
         config.setMemoryManagerBackend(memBackend.getValue());
+        config.setMemoryReviewRequired(memoryReviewRequired.isSelected());
         config.setPermissionMode(permissionModeBox.getValue());
         repository.saveAgentConfig(currentAgent.getId(), config);
         LOGGER.log(Level.INFO, "Save Agent configuration: agent={0}", currentAgent.getId());
@@ -302,6 +316,8 @@ public class ConfigurationView implements ViewPane {
                 config.getConsoleLocale() == null || config.getConsoleLocale().isBlank()
                         ? "zh"
                         : config.getConsoleLocale());
+        memBackend.setValue(config.getMemoryManagerBackend());
+        memoryReviewRequired.setSelected(config.isMemoryReviewRequired());
         permissionModeBox.setValue(config.getPermissionMode());
     }
 }

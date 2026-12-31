@@ -57,6 +57,9 @@ public class AgentConfiguration {
     /** Memory management backend type. */
     private String memoryManagerBackend = "remelight";
 
+    /** Whether long-term Hermes memory changes require human review before commit. */
+    private boolean memoryReviewRequired = true;
+
     /** Maximum context length. */
     private int maxContextLength = 131072;
 
@@ -236,6 +239,16 @@ public class AgentConfiguration {
     /** Set memory management backend type. */
     public void setMemoryManagerBackend(String memoryManagerBackend) {
         this.memoryManagerBackend = memoryManagerBackend;
+    }
+
+    /** Check whether long-term memory changes require user review before being applied. */
+    public boolean isMemoryReviewRequired() {
+        return memoryReviewRequired;
+    }
+
+    /** Set whether long-term memory changes require user review before being applied. */
+    public void setMemoryReviewRequired(boolean memoryReviewRequired) {
+        this.memoryReviewRequired = memoryReviewRequired;
     }
 
     /** Get maximum context length. */

@@ -38,7 +38,7 @@ public class DatabaseManager implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(DatabaseManager.class.getName());
     private static final int VALIDATION_TIMEOUT_SECONDS = 2;
     private static final long IDLE_CHECK_THRESHOLD_MS = 10_000L;
-    private static final int TARGET_SCHEMA_VERSION = 9;
+    private static final int TARGET_SCHEMA_VERSION = 10;
 
     private final Path databasePath;
     private final String jdbcUrl;
@@ -451,6 +451,9 @@ public class DatabaseManager implements AutoCloseable {
                         }
                         if (currentVersion < 9) {
                             migrateToV9(conn);
+                        }
+                        if (currentVersion < 10) {
+                            migrateToV10(conn);
                         }
                     });
             schemaInitialized.set(true);
@@ -1013,6 +1016,51 @@ public class DatabaseManager implements AutoCloseable {
                 "Add model_role column and index to token_usage for Orchestrator/Executor"
                         + " efficiency analytics");
         LOGGER.info("Schema migration to V9 completed successfully.");
+    }
+
+    /**
+     * Applies the V10 schema migration creating {@code memory_change_proposals} for staging and
+     * reviewing Hermes long-term memory mutations prior to commit.
+     *
+     * @param conn active connection within transaction
+     * @throws SQLException on DDL error
+     */
+    private void migrateToV10(Connection conn) throws SQLException {
+        LOGGER.info("Applying schema migration to V10 (memory_change_proposals table)...");
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS memory_change_proposals (
+                        id TEXT PRIMARY KEY,
+                        agent_id VARCHAR(255) NOT NULL,
+                        project_id VARCHAR(255) NOT NULL DEFAULT '',
+                        session_id VARCHAR(255) NOT NULL DEFAULT '',
+                        memory_tier VARCHAR(32) NOT NULL,
+                        source VARCHAR(32) NOT NULL,
+                        action VARCHAR(32) NOT NULL,
+                        target_key VARCHAR(255) NOT NULL DEFAULT '',
+                        summary TEXT NOT NULL DEFAULT '',
+                        rationale TEXT NOT NULL DEFAULT '',
+                        before_content TEXT NOT NULL DEFAULT '',
+                        after_content TEXT NOT NULL DEFAULT '',
+                        payload_json TEXT NOT NULL DEFAULT '{}',
+                        status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+                        created_at INTEGER NOT NULL,
+                        resolved_at INTEGER NOT NULL DEFAULT 0
+                    );
+                    """);
+            stmt.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_mem_proposals_status ON memory_change_proposals"
+                            + " (status, created_at ASC);");
+            stmt.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_mem_proposals_agent_status ON"
+                            + " memory_change_proposals (agent_id, status, created_at ASC);");
+        }
+        recordSchemaVersion(
+                conn,
+                10,
+                "Add memory_change_proposals table for long-term memory change review workflow");
+        LOGGER.info("Schema migration to V10 completed successfully.");
     }
 
     private static void addColumnIfMissing(Statement stmt, String alterSql) {

@@ -55,6 +55,8 @@ import ai.emailclaw.emailclaw.service.WakeupDispatcherService;
 import ai.emailclaw.emailclaw.service.memory.CuratedMemoryStore;
 import ai.emailclaw.emailclaw.service.memory.DialecticUserModelingService;
 import ai.emailclaw.emailclaw.service.memory.MemoAutoSync;
+import ai.emailclaw.emailclaw.service.memory.MemoryChangeProposalQueue;
+import ai.emailclaw.emailclaw.service.memory.MemoryChangeReviewService;
 import ai.emailclaw.emailclaw.service.memory.MemoryCuratorService;
 import ai.emailclaw.emailclaw.service.memory.MemoryRecallMiddleware;
 import ai.emailclaw.emailclaw.service.memory.MemoryService;
@@ -81,6 +83,7 @@ import ai.emailclaw.emailclaw.storage.sqlite.SqliteAgentStatsRepository;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteArtifactRepository;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteChatSessionRepository;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteCronHistoryRepository;
+import ai.emailclaw.emailclaw.storage.sqlite.SqliteMemoryChangeProposalRepository;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteMemoryRepository;
 import ai.emailclaw.emailclaw.storage.sqlite.SqliteTokenUsageRepository;
 import ai.emailclaw.emailclaw.tools.fetch.DefaultLocalHttpFetcher;
@@ -177,7 +180,8 @@ public final class ApplicationBootstrap {
             CuratedMemoryStore curatedMemoryStore,
             MemoryCuratorService memoryCuratorService,
             MemoAutoSync memoAutoSync,
-            ModelRoutingService modelRoutingService) {}
+            ModelRoutingService modelRoutingService,
+            MemoryChangeReviewService memoryChangeReviewService) {}
 
     /**
      * Execute the complete core application initialization and assembly process.
@@ -270,11 +274,29 @@ public final class ApplicationBootstrap {
         // Message bus and sub-agent registry (prerequisite dependencies for ToolRuntimeContext)
         MessageBusService messageBusService = new MessageBusService(projectService);
         SpawnRegistryService spawnRegistryService = new SpawnRegistryService(databaseManager);
-        MemoryService memoryService = new MemoryService(sqliteMemoryRepository, projectService);
-        CuratedMemoryStore curatedMemoryStore = new CuratedMemoryStore(repository);
+        SqliteMemoryChangeProposalRepository memoryChangeProposalRepository =
+                new SqliteMemoryChangeProposalRepository(databaseManager);
+        MemoryChangeProposalQueue memoryChangeProposalQueue =
+                new MemoryChangeProposalQueue(memoryChangeProposalRepository, repository);
+        MemoryService memoryService =
+                new MemoryService(
+                        sqliteMemoryRepository, projectService, memoryChangeProposalQueue);
+        CuratedMemoryStore curatedMemoryStore =
+                new CuratedMemoryStore(repository, memoryChangeProposalQueue);
         Fts5SearchService fts5SearchService = new Fts5SearchService(databaseManager);
         DialecticUserModelingService dialecticUserModelingService =
-                new DialecticUserModelingService(databaseManager, repository, modelRoutingService);
+                new DialecticUserModelingService(
+                        databaseManager,
+                        repository,
+                        modelRoutingService,
+                        memoryChangeProposalQueue);
+        MemoryChangeReviewService memoryChangeReviewService =
+                new MemoryChangeReviewService(
+                        memoryChangeProposalQueue,
+                        curatedMemoryStore,
+                        memoryService,
+                        dialecticUserModelingService,
+                        repository);
         ToolRuntimeContext toolRuntimeContext =
                 new ToolRuntimeContext(
                         repository,
@@ -509,7 +531,8 @@ public final class ApplicationBootstrap {
                 curatedMemoryStore,
                 memoryCuratorService,
                 memoAutoSync,
-                modelRoutingService);
+                modelRoutingService,
+                memoryChangeReviewService);
     }
 
     /**
