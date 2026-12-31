@@ -156,7 +156,7 @@ public class MemoAutoSync implements AutoCloseable {
                         ? truncateToWarmLimit(normalizedSummary)
                         : truncateToWarmLimit(dailyExcerpt);
         if (!warmContent.isEmpty()) {
-            memoryService.saveBoundedNote(
+            memoryService.saveBoundedNoteDirect(
                     agentId, COMPACTION_NOTE_KEY, warmContent, MemoryScope.PROJECT, projectId);
         }
 
@@ -166,7 +166,8 @@ public class MemoAutoSync implements AutoCloseable {
                         try {
                             Model model =
                                     DialecticUserModelingService.buildChatModel(provider, modelId);
-                            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, model);
+                            curatedMemoryStore.mergeCompactionSummary(
+                                    agentId, digestStr, model, MemoryChangeSource.COMPACTION_SYNC);
                         } catch (Exception e) {
                             LOGGER.log(
                                     Level.WARNING,
@@ -174,11 +175,13 @@ public class MemoAutoSync implements AutoCloseable {
                                             + " deterministically: agent="
                                             + agentId,
                                     e);
-                            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, null);
+                            curatedMemoryStore.mergeCompactionSummary(
+                                    agentId, digestStr, null, MemoryChangeSource.COMPACTION_SYNC);
                         }
                     });
         } else {
-            curatedMemoryStore.mergeCompactionSummary(agentId, digestStr, null);
+            curatedMemoryStore.mergeCompactionSummary(
+                    agentId, digestStr, null, MemoryChangeSource.COMPACTION_SYNC);
         }
         LOGGER.log(
                 Level.INFO,

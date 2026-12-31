@@ -231,7 +231,8 @@ public class MemoryCuratorService implements AutoCloseable {
         if (before.usedChars() > before.maxChars()
                 || (before.percentUsed() >= CURATED_COMPACT_TRIGGER_PERCENT
                         && optionalModel != null)) {
-            curatedMemoryStore.compactCuratedMemory(agentId, optionalModel);
+            curatedMemoryStore.compactCuratedMemory(
+                    agentId, optionalModel, MemoryChangeSource.MEMORY_CURATOR);
             compacted = true;
         }
         CuratedMemoryStore.MemoryBudgetStatus after = curatedMemoryStore.getBudgetStatus(agentId);

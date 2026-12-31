@@ -31,6 +31,7 @@ import ai.emailclaw.emailclaw.service.SecurityService;
 import ai.emailclaw.emailclaw.service.SkillService;
 import ai.emailclaw.emailclaw.service.ToolRuntimeContext;
 import ai.emailclaw.emailclaw.service.ToolService;
+import ai.emailclaw.emailclaw.service.memory.MemoryChangeReviewService;
 import ai.emailclaw.emailclaw.storage.AppContext;
 import java.awt.Desktop;
 import java.util.ArrayList;
@@ -93,6 +94,15 @@ public class MainWindow extends BorderPane {
     private final ToolRuntimeContext toolRuntimeContext;
 
     private final MessageBusService messageBusService;
+
+    private final MemoryChangeReviewService memoryChangeReviewService;
+
+    private final Button memoryReviewBadgeBtn = new Button();
+
+    private MemoryChangeReviewDialog memoryReviewDialog;
+
+    private final PauseTransition memoryReviewCoalesceTimer =
+            new PauseTransition(Duration.millis(600));
 
     private final AppContext repository;
 
@@ -160,6 +170,46 @@ public class MainWindow extends BorderPane {
             MarketService marketService,
             MessageBusService messageBusService,
             ToolRuntimeContext toolRuntimeContext) {
+        this(
+                repository,
+                agentService,
+                projectService,
+                providerService,
+                skillService,
+                toolService,
+                chatService,
+                channelService,
+                cronJobService,
+                mcpService,
+                acpService,
+                securityService,
+                backupService,
+                pluginManager,
+                marketService,
+                messageBusService,
+                toolRuntimeContext,
+                null);
+    }
+
+    public MainWindow(
+            AppContext repository,
+            AgentService agentService,
+            ProjectService projectService,
+            ProviderService providerService,
+            SkillService skillService,
+            ToolService toolService,
+            ChatService chatService,
+            ChannelService channelService,
+            CronJobService cronJobService,
+            McpService mcpService,
+            AcpService acpService,
+            SecurityService securityService,
+            BackupService backupService,
+            PluginManager pluginManager,
+            MarketService marketService,
+            MessageBusService messageBusService,
+            ToolRuntimeContext toolRuntimeContext,
+            MemoryChangeReviewService memoryChangeReviewService) {
         this.repository = repository;
         this.agentService = agentService;
         this.projectService = projectService;
@@ -171,6 +221,7 @@ public class MainWindow extends BorderPane {
         this.currentAgent = agentService.currentDefault();
         this.currentProject = projectService.currentDefault();
         this.toolRuntimeContext = toolRuntimeContext;
+        this.memoryChangeReviewService = memoryChangeReviewService;
         LOGGER.log(
                 Level.INFO,
                 "Initializing main window, current Project: {0}, current Agent: {1}",
@@ -325,6 +376,82 @@ public class MainWindow extends BorderPane {
                 .addChangeListener(
                         ai.emailclaw.emailclaw.storage.ConfigManager.EVENT_SESSIONS,
                         () -> Platform.runLater(this::renderTasksList));
+        wireMemoryReviewNotifications();
+    }
+
+    private void wireMemoryReviewNotifications() {
+        if (memoryChangeReviewService == null) {
+            return;
+        }
+        memoryReviewCoalesceTimer.setOnFinished(e -> openOrRefreshMemoryReviewDialog());
+        memoryChangeReviewService.addProposalListener(
+                proposal ->
+                        Platform.runLater(
+                                () -> {
+                                    updateMemoryReviewBadge();
+                                    memoryReviewCoalesceTimer.playFromStart();
+                                }));
+        memoryChangeReviewService.addQueueChangedListener(
+                () ->
+                        Platform.runLater(
+                                () -> {
+                                    updateMemoryReviewBadge();
+                                    if (memoryReviewDialog != null
+                                            && memoryReviewDialog.isShowing()) {
+                                        memoryReviewDialog.refreshProposals();
+                                    }
+                                }));
+        memoryChangeReviewService.addMemoryCommittedListener(
+                agentId ->
+                        Platform.runLater(
+                                () -> {
+                                    ViewPane filesPane = views.get(ViewIds.FILES);
+                                    if (filesPane != null) {
+                                        filesPane.refresh();
+                                    }
+                                }));
+        Platform.runLater(this::updateMemoryReviewBadge);
+    }
+
+    private void updateMemoryReviewBadge() {
+        if (memoryChangeReviewService == null) {
+            memoryReviewBadgeBtn.setVisible(false);
+            memoryReviewBadgeBtn.setManaged(false);
+            return;
+        }
+        int pending = memoryChangeReviewService.countPending();
+        boolean hasPending = pending > 0;
+        memoryReviewBadgeBtn.setText("Memory Reviews (" + pending + ")");
+        memoryReviewBadgeBtn.setVisible(hasPending);
+        memoryReviewBadgeBtn.setManaged(hasPending);
+    }
+
+    private void openOrRefreshMemoryReviewDialog() {
+        if (memoryChangeReviewService == null) {
+            return;
+        }
+        if (getScene() == null
+                || getScene().getWindow() == null
+                || !getScene().getWindow().isShowing()) {
+            return;
+        }
+        if (memoryChangeReviewService.countPending() == 0) {
+            if (memoryReviewDialog != null && memoryReviewDialog.isShowing()) {
+                memoryReviewDialog.refreshProposals();
+            }
+            return;
+        }
+        if (memoryReviewDialog == null) {
+            memoryReviewDialog =
+                    new MemoryChangeReviewDialog(
+                            getScene().getWindow(),
+                            memoryChangeReviewService,
+                            currentAgent != null ? currentAgent.getId() : null);
+        } else {
+            memoryReviewDialog.setFallbackAgentId(
+                    currentAgent != null ? currentAgent.getId() : null);
+        }
+        memoryReviewDialog.showAndFocus();
     }
 
     private Node buildTopBar() {
@@ -370,7 +497,11 @@ public class MainWindow extends BorderPane {
                         changelogItem,
                         faqItem);
         documentation.getStyleClass().add("link-btn");
-        top.getChildren().addAll(brand, versionBox, spacer, documentation);
+        memoryReviewBadgeBtn.getStyleClass().add("memory-review-badge-btn");
+        memoryReviewBadgeBtn.setVisible(false);
+        memoryReviewBadgeBtn.setManaged(false);
+        memoryReviewBadgeBtn.setOnAction(e -> openOrRefreshMemoryReviewDialog());
+        top.getChildren().addAll(brand, versionBox, spacer, memoryReviewBadgeBtn, documentation);
         top.getChildren().add(navLink("GitHub", "https://github.com/emailclaw/emailclaw"));
         codeModeButton.getStyleClass().add("link-btn");
         codeModeButton.setOnAction(e -> toggleCodingMode(codeModeButton));

@@ -99,7 +99,8 @@ public class FxApp extends Application {
                         bootstrapResult.pluginManager(),
                         bootstrapResult.marketService(),
                         messageBusService,
-                        bootstrapResult.toolRuntimeContext());
+                        bootstrapResult.toolRuntimeContext(),
+                        bootstrapResult.memoryChangeReviewService());
         // Set default window size
         Scene scene = new Scene(root, 1680, 960);
         // Load global CSS stylesheet
